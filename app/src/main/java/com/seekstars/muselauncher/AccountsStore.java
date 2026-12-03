@@ -159,6 +159,43 @@ public class AccountsStore {
         return save();
     }
 
+    private int indexOf(long id) {
+        for (int i = 0; i < accounts.size(); i++) {
+            if (accounts.get(i).id == id) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * 拖动排序：把账号移到目标位置。toIndex 越界时 clamp 到首/末位；
+     * 账号不存在或目标就是原位置时返回 false（不写盘）。
+     * 顺序随 list JSON 一起 save() 持久化，重启后仍在；
+     * 只改顺序，不动账号的登录数据、代理、改名等字段。
+     */
+    public synchronized boolean move(long id, int toIndex) {
+        int from = indexOf(id);
+        if (from < 0) return false;
+        int target = Math.max(0, Math.min(toIndex, accounts.size() - 1));
+        if (target == from) return false;
+        Account a = accounts.remove(from);
+        accounts.add(target, a);
+        return save();
+    }
+
+    /** 上移一位；已在首位时返回 false */
+    public synchronized boolean moveUp(long id) {
+        int i = indexOf(id);
+        if (i <= 0) return false;
+        return move(id, i - 1);
+    }
+
+    /** 下移一位；已在末位时返回 false */
+    public synchronized boolean moveDown(long id) {
+        int i = indexOf(id);
+        if (i < 0 || i >= accounts.size() - 1) return false;
+        return move(id, i + 1);
+    }
+
     public synchronized void setCurrent(long id) {
         if (currentId == id) return; // 无变化不写盘
         currentId = id;
