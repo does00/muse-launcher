@@ -196,6 +196,58 @@ public class AccountsStore {
         return move(id, i + 1);
     }
 
+    /**
+     * 导入备份的账号列表（AccountBackup.parseImport 的结果）。
+     * 按 id 去重合并（upsert）：备份里 id 已存在的账号，原地更新名称、代理、
+     * 标签、文字头像，不新建账号；id 不存在时才追加为新账号（保留原 id，
+     * 头像图片文件按 id 存放，同机恢复时可继续用），非法 id 时分配新 id。
+     * 这样同一份备份反复导入不会越导越多；新账号才追加到列表末尾，已有
+     * 账号保持原有顺序。图片头像与快捷方式令牌不随备份导出，导入后统一
+     * 为文字头像、无令牌。返回实际处理的条数（更新+新增，0 表示无可导入
+     * 内容，不写盘）。
+     */
+    public synchronized int importAccounts(List<Account> imported) {
+        if (imported == null || imported.isEmpty()) return 0;
+        int count = 0;
+        for (Account src : imported) {
+            if (src == null) continue;
+            String name = src.name == null || src.name.isEmpty()
+                    ? "Muse " + nextId : src.name;
+            Account existing = src.id > 0 ? findById(src.id) : null;
+            if (existing != null) {
+                // 已有账号：原地更新，不新建
+                existing.name = name;
+                existing.avatar = src.avatar == null || src.avatar.isEmpty() ? "m" : src.avatar;
+                existing.hasImage = false;
+                existing.shortcutToken = null;
+                existing.proxy = src.proxy == null ? "" : src.proxy;
+                existing.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
+                count++;
+                continue;
+            }
+            long id = src.id;
+            if (id <= 0) {
+                id = nextId++;
+            } else if (id >= nextId) {
+                nextId = id + 1;
+            }
+            Account a = new Account(id, name);
+            a.avatar = src.avatar == null || src.avatar.isEmpty() ? "m" : src.avatar;
+            a.hasImage = false;
+            a.shortcutToken = null;
+            a.proxy = src.proxy == null ? "" : src.proxy;
+            a.tags = src.tags != null ? new ArrayList<>(src.tags) : new ArrayList<>();
+            accounts.add(a);
+            count++;
+        }
+        if (count == 0) return 0;
+        if (currentId == -1 || findById(currentId) == null) {
+            currentId = accounts.get(0).id;
+        }
+        save();
+        return count;
+    }
+
     public synchronized void setCurrent(long id) {
         if (currentId == id) return; // 无变化不写盘
         currentId = id;
