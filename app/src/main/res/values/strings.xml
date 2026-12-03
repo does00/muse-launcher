@@ -219,4 +219,9 @@
     <string name="task_default_summary_waiting">Waiting for review confirmation</string>
     <string name="task_default_summary_done">Response completed</string>
     <string name="task_default_summary_evicted">Page hibernated; tap to view latest status</string>
+    <string name="reorder_title">Reorder \"%s\"</string>
+    <string name="reorder_move_up">Move up</string>
+    <string name="reorder_move_down">Move down</string>
+    <string name="reorder_move_top">Move to top</string>
+    <string name="reorder_move_bottom">Move to bottom</string>
 </resources>
