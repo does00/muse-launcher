@@ -5,6 +5,7 @@ import android.app.ActivityManager;
 import android.app.Dialog;
 import android.app.DownloadManager;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -35,6 +36,7 @@ import android.text.style.ForegroundColorSpan;
 import android.util.Base64;
 import android.util.Log;
 import android.util.SparseArray;
+import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
@@ -131,6 +133,9 @@ public class MainActivity extends AppCompatActivity {
     private ImageButton btnCollapse;
     private LinearLayout railAvatars;
     private LinearLayout accountList;
+    // 拖动排序状态：正在被拖的账号 id（-1=无拖动），以及本次拖动是否已落点成功
+    private long draggingAccountId = -1;
+    private boolean dragDropHandled;
     private View searchBox;
     private ImageView searchIcon;
     private EditText searchInput;
@@ -315,6 +320,8 @@ public class MainActivity extends AppCompatActivity {
         btnCollapse = findViewById(R.id.btnCollapse);
         railAvatars = findViewById(R.id.railAvatars);
         accountList = findViewById(R.id.accountList);
+        // 抽屉账号列表是拖动排序的落点容器（长按行开始拖动，见 makeDrawerRow）
+        accountList.setOnDragListener(this::onAccountListDrag);
         searchBox = findViewById(R.id.searchBox);
         searchIcon = findViewById(R.id.searchIcon);
         searchInput = findViewById(R.id.drawerSearch);
@@ -4066,8 +4073,122 @@ public class MainActivity extends AppCompatActivity {
                     renderAccounts();
                 }));
 
+        // 拖动排序：行上带账号 id 标签，落点时按它换算目标位置。
+        // 长按开始拖动（半透明反馈）；拖动框架起不来时弹出上移/下移菜单兜底。
+        row.setTag(a.id);
+        row.setOnLongClickListener(v -> {
+            ClipData clip = ClipData.newPlainText("muse-account", String.valueOf(a.id));
+            draggingAccountId = a.id;
+            dragDropHandled = false;
+            boolean started = v.startDragAndDrop(clip, new View.DragShadowBuilder(v), v, 0);
+            if (started) {
+                v.setAlpha(0.5f);
+            } else {
+                draggingAccountId = -1;
+                showReorderMenu(a);
+            }
+            return true;
+        });
+
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
+    }
+
+    /** 抽屉账号列表的拖动落点处理（accountList 容器上的 OnDragListener）。 */
+    private boolean onAccountListDrag(View v, DragEvent event) {
+        if (accountList == null) return false;
+        switch (event.getAction()) {
+            case DragEvent.ACTION_DRAG_STARTED: {
+                ClipDescription desc = event.getClipDescription();
+                return desc != null && "muse-account".equals(desc.getLabel());
+            }
+            case DragEvent.ACTION_DRAG_LOCATION: {
+                // 拖到哪一行上方就把那行半透明，提示落点位置
+                for (int i = 0; i < accountList.getChildCount(); i++) {
+                    View child = accountList.getChildAt(i);
+                    child.setAlpha(event.getY() < child.getTop() + child.getHeight() / 2f ? 0.5f : 1f);
+                }
+                return true;
+            }
+            case DragEvent.ACTION_DRAG_EXITED: {
+                for (int i = 0; i < accountList.getChildCount(); i++) {
+                    accountList.getChildAt(i).setAlpha(1f);
+                }
+                return true;
+            }
+            case DragEvent.ACTION_DROP: {
+                long id = -1;
+                try {
+                    CharSequence text = event.getClipData().getItemAt(0).getText();
+                    if (text != null) id = Long.parseLong(text.toString());
+                } catch (Exception ignored) {
+                }
+                dragDropHandled = true;
+                draggingAccountId = -1;
+                if (id >= 0) {
+                    store.move(id, dropTargetIndex(event.getY(), id));
+                }
+                renderAccounts();
+                return true;
+            }
+            case DragEvent.ACTION_DRAG_ENDED: {
+                // 拖动没落点成功（中途取消/拖出列表）：恢复透明度，并弹出
+                // 上移/下移菜单兜底，保证在拖动框架不好用的机型上也能排序。
+                long id = draggingAccountId;
+                draggingAccountId = -1;
+                renderAccounts();
+                if (!dragDropHandled && id >= 0) {
+                    Account a = store.findById(id);
+                    if (a != null) showReorderMenu(a);
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 按落点 Y 坐标换算 store 里的目标位置：取第一个中心线低于落点的可见行，
+     * 移到它在 store 中的位置；落到最后一行之下则移到末位。
+     * （搜索过滤时可见行是 store 的子集，按行上带的账号 id 换算，不按可见序号。）
+     */
+    private int dropTargetIndex(float y, long draggedId) {
+        if (accountList == null) return Math.max(0, store.all().size() - 1);
+        for (int i = 0; i < accountList.getChildCount(); i++) {
+            View child = accountList.getChildAt(i);
+            Object tag = child.getTag();
+            if (!(tag instanceof Long)) continue;
+            long childId = (Long) tag;
+            if (childId == draggedId) continue;
+            if (y < child.getTop() + child.getHeight() / 2f) {
+                for (int j = 0; j < store.all().size(); j++) {
+                    if (store.all().get(j).id == childId) return j;
+                }
+            }
+        }
+        return Math.max(0, store.all().size() - 1);
+    }
+
+    /** 排序兜底菜单：上移 / 下移 / 移到最前面 / 移到最后面（拖动失败时用）。 */
+    private void showReorderMenu(Account a) {
+        CharSequence[] items = new CharSequence[]{
+                getString(R.string.reorder_move_up),
+                getString(R.string.reorder_move_down),
+                getString(R.string.reorder_move_top),
+                getString(R.string.reorder_move_bottom)};
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.reorder_title, a.name))
+                .setItems(items, (dialog, which) -> {
+                    boolean ok;
+                    if (which == 0) ok = store.moveUp(a.id);
+                    else if (which == 1) ok = store.moveDown(a.id);
+                    else if (which == 2) ok = store.move(a.id, 0);
+                    else ok = store.move(a.id, store.all().size() - 1);
+                    if (ok) renderAccounts();
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
     }
 
     /** 账号头像磁贴：图片头像（圆角位图）优先，否则文字磁贴（按字宽自动缩放，双字不换行不裁切） */
