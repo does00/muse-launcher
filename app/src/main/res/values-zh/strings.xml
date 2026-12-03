@@ -219,4 +219,9 @@
     <string name="task_default_summary_waiting">等待审核确认</string>
     <string name="task_default_summary_done">回复已完成</string>
     <string name="task_default_summary_evicted">页面已休眠回收，点击查看最新状态</string>
+    <string name="reorder_title">调整「%s」的位置</string>
+    <string name="reorder_move_up">上移</string>
+    <string name="reorder_move_down">下移</string>
+    <string name="reorder_move_top">移到最前面</string>
+    <string name="reorder_move_bottom">移到最后面</string>
 </resources>
