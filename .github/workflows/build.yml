@@ -19,8 +19,17 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # Do NOT use android-actions/setup-android: it runs
+      # `sdkmanager tools`, a package that no longer exists, and fails
+      # with exit code 1 on current runners (verified 2026-12-03).
+      # ubuntu-latest already ships an Android SDK at $ANDROID_HOME,
+      # so just make sure the exact platform / build-tools we need
+      # are installed, using the current package names.
+      - name: Ensure Android SDK 34
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
