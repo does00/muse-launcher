@@ -88,11 +88,18 @@ import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -211,6 +218,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView btnCheckUpdate;
     private ActivityResultLauncher<Uri> pickDownloadDirLauncher;
     private ActivityResultLauncher<Intent> installPermissionLauncher;
+    private ActivityResultLauncher<String> backupExportLauncher;
+    private ActivityResultLauncher<String[]> backupImportLauncher;
 
     private static final String UPDATE_DOWNLOAD_TOKEN = "__app_update__";
     /** 闲置 30 秒自动回收下载工作线程，不下载时零后台线程常驻 */
@@ -398,6 +407,11 @@ public class MainActivity extends AppCompatActivity {
         });
         pickDownloadDirLauncher = registerForActivityResult(
                 new ActivityResultContracts.OpenDocumentTree(), this::onDownloadDirPicked);
+        backupExportLauncher = registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("application/json"),
+                this::onBackupExportPicked);
+        backupImportLauncher = registerForActivityResult(
+                new ActivityResultContracts.OpenDocument(), this::onBackupImportPicked);
         installPermissionLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(), result -> {
                     File apk = pendingInstallApk;
@@ -910,6 +924,22 @@ public class MainActivity extends AppCompatActivity {
             gsBtnPickDir.setOnClickListener(v -> {
                 dialog.dismiss();
                 openDownloadDirPicker();
+            });
+        }
+
+        // 账号备份（导出 / 导入）：导出前先提示文件含代理账密
+        TextView gsBtnBackupExport = content.findViewById(R.id.gsBtnBackupExport);
+        TextView gsBtnBackupImport = content.findViewById(R.id.gsBtnBackupImport);
+        if (gsBtnBackupExport != null) {
+            gsBtnBackupExport.setOnClickListener(v -> {
+                dialog.dismiss();
+                exportBackup();
+            });
+        }
+        if (gsBtnBackupImport != null) {
+            gsBtnBackupImport.setOnClickListener(v -> {
+                dialog.dismiss();
+                importBackup();
             });
         }
 
@@ -2198,6 +2228,93 @@ public class MainActivity extends AppCompatActivity {
         store.setDownloadTreeUri("");
         refreshDownloadDirUi();
         toast(getString(R.string.toast_download_dir_reset));
+    }
+
+    // ---------- 账号备份（导出 / 导入） ----------
+    // 只备份账号列表（名称、代理、顺序、标签、文字头像），不含登录态、Cookie
+    // 与 WebView Profile 数据；恢复后需重新登录。导出文件含代理账密，导出前提示。
+
+    private void exportBackup() {
+        if (store == null) return;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.backup_warn_title)
+                .setMessage(R.string.backup_warn_msg)
+                .setNegativeButton(R.string.btn_cancel, null)
+                .setPositiveButton(R.string.gs_backup_export, (d, w) -> {
+                    if (backupExportLauncher == null) return;
+                    try {
+                        String name = "muse-launcher-accounts-"
+                                + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                                        .format(new Date()) + ".json";
+                        backupExportLauncher.launch(name);
+                    } catch (Exception e) {
+                        toast(getString(R.string.toast_backup_export_failed));
+                    }
+                })
+                .show();
+    }
+
+    private void onBackupExportPicked(Uri uri) {
+        if (uri == null || store == null) return;
+        String json = AccountBackup.exportJson(store.all());
+        if (json == null) {
+            toast(getString(R.string.toast_backup_export_failed));
+            return;
+        }
+        try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+            if (out == null) throw new IOException("openOutputStream returned null");
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            toast(getString(R.string.toast_backup_export_ok));
+        } catch (Exception e) {
+            toast(getString(R.string.toast_backup_export_failed));
+        }
+    }
+
+    private void importBackup() {
+        if (backupImportLauncher == null) return;
+        try {
+            backupImportLauncher.launch(new String[]{"application/json"});
+        } catch (Exception e) {
+            toast(getString(R.string.toast_backup_import_failed));
+        }
+    }
+
+    private void onBackupImportPicked(Uri uri) {
+        if (uri == null || store == null) return;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("openInputStream returned null");
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int n;
+            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            String raw = buf.toString(StandardCharsets.UTF_8.name());
+            List<Account> parsed = AccountBackup.parseImport(raw);
+            if (parsed == null || parsed.isEmpty()) {
+                toast(getString(R.string.toast_backup_import_corrupt));
+                return;
+            }
+            // 先弹窗确认再导入：已有账号会被覆盖更新，不是不声不响新建
+            AccountBackup.ImportSummary summary =
+                    AccountBackup.summarize(store.all(), parsed);
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.backup_import_title)
+                    .setMessage(getString(R.string.backup_import_msg,
+                            summary.total, summary.update, summary.add))
+                    .setNegativeButton(R.string.btn_cancel, null)
+                    .setPositiveButton(R.string.gs_backup_import, (d, w) -> {
+                        int count = store.importAccounts(parsed);
+                        if (count <= 0) {
+                            toast(getString(R.string.toast_backup_import_corrupt));
+                            return;
+                        }
+                        renderAccounts();
+                        toast(getString(R.string.toast_backup_import_ok, count));
+                    })
+                    .show();
+        } catch (Exception e) {
+            toast(getString(R.string.toast_backup_import_failed));
+        }
     }
 
     private void refreshDownloadDirUi() {
