@@ -987,6 +987,10 @@ public class MainActivity extends AppCompatActivity {
                 wv.setVisibility(keepAlive ? View.INVISIBLE : View.GONE);
                 if (keepAlive) wv.onResume();
                 else wv.onPause();
+                // P0-2：绝不向后台 WebView 注入自动审批脚本 —— 注入会触发它的页面
+                // 点击/发请求，而此时全局代理属于前台账号，流量就串了。后台页面的
+                // 审批脚本等它切回前台（或下次页面加载完成）时再同步。
+                continue;
             }
             if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
                 wv.evaluateJavascript(js, null);
@@ -1057,6 +1061,8 @@ public class MainActivity extends AppCompatActivity {
                 wv.setVisibility(View.GONE);
                 wv.onPause();
             }
+            // P0-2：同上，任务探针脚本只注入当前 WebView，不向后台 WebView 注入。
+            if (wv != currentWebView) continue;
             if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
                 wv.evaluateJavascript(js, null);
             }
@@ -1643,6 +1649,9 @@ public class MainActivity extends AppCompatActivity {
         }
         syncThemeCookie(a.id);
 
+        // P0-2：先按本账号重设代理，再加载 —— 新建 WebView 的首次加载也必须走本账号的代理。
+        // 调用方 switchTo() 已先设过一次，这里是双保险（渲染进程崩溃重建等路径也会走到这里）。
+        ProxyHelper.applyForAccount(a.id, a.proxy);
         loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
         Log.i("MusePerf", "load start id=" + a.id);
         wv.loadUrl(START_URL);
@@ -1943,7 +1952,7 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == REQ_CONFIG && resultCode == RESULT_OK && store != null) {
             store.reload();
             Account cur = store.findById(store.getCurrentId());
-            if (cur != null) ProxyHelper.apply(cur.proxy);
+            if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
             // 头像图片可能已更新，失效该账号的内存缓存再重渲染
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
             if (changedId >= 0) AvatarStore.evict(changedId);
@@ -1975,7 +1984,8 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
         refreshLogged(false);
         Account cur = store.findById(store.getCurrentId());
-        ProxyHelper.apply(cur != null ? cur.proxy : "");
+        if (cur != null) ProxyHelper.applyForAccount(cur.id, cur.proxy);
+        else ProxyHelper.apply("");
     }
 
     @Override
@@ -2234,14 +2244,31 @@ public class MainActivity extends AppCompatActivity {
     // 只备份账号列表（名称、代理、顺序、标签、文字头像），不含登录态、Cookie
     // 与 WebView Profile 数据；恢复后需重新登录。导出文件含代理账密，导出前提示。
 
+    /** 导出时是否含代理凭据：默认 false，由导出弹窗里的勾选框决定。 */
+    private boolean pendingExportIncludeCreds = false;
+
     private void exportBackup() {
         if (store == null) return;
+        // P1-1：导出默认不含代理凭据；显式勾选“包含代理凭据”才含，且弹窗里有警告。
+        android.widget.LinearLayout layout = new android.widget.LinearLayout(this);
+        layout.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = dp(20);
+        layout.setPadding(pad, dp(8), pad, 0);
+        TextView warn = new TextView(this);
+        warn.setText(R.string.backup_warn_msg);
+        warn.setTextSize(15f);
+        layout.addView(warn);
+        android.widget.CheckBox includeCreds = new android.widget.CheckBox(this);
+        includeCreds.setText(R.string.backup_include_creds);
+        includeCreds.setChecked(false);
+        layout.addView(includeCreds);
         new AlertDialog.Builder(this)
                 .setTitle(R.string.backup_warn_title)
-                .setMessage(R.string.backup_warn_msg)
+                .setView(layout)
                 .setNegativeButton(R.string.btn_cancel, null)
                 .setPositiveButton(R.string.gs_backup_export, (d, w) -> {
                     if (backupExportLauncher == null) return;
+                    pendingExportIncludeCreds = includeCreds.isChecked();
                     try {
                         String name = "muse-launcher-accounts-"
                                 + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
@@ -2256,7 +2283,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void onBackupExportPicked(Uri uri) {
         if (uri == null || store == null) return;
-        String json = AccountBackup.exportJson(store.all());
+        String json = AccountBackup.exportJson(store.all(), pendingExportIncludeCreds);
+        pendingExportIncludeCreds = false;
         if (json == null) {
             toast(getString(R.string.toast_backup_export_failed));
             return;
@@ -3381,9 +3409,39 @@ public class MainActivity extends AppCompatActivity {
                                 return cancelFlag.get();
                             }
                         });
+                // P0-1：安装前校验 SHA256。没有校验文件、拉不到校验文件或哈希
+                // 对不上时一律拒绝安装并删除已下载的包（fail closed），绝不安装。
+                String shaError = null;
+                if (info.sha256Url == null || info.sha256Url.isEmpty()) {
+                    shaError = getString(R.string.toast_update_sha256_missing);
+                } else {
+                    try {
+                        String expected = AppUpdateHelper.fetchExpectedSha256(
+                                info.sha256Url, info.apkName, proxy);
+                        if (!AppUpdateHelper.verifyApkSha256(apk, expected)) {
+                            shaError = getString(R.string.toast_update_sha256_mismatch);
+                        }
+                    } catch (Exception e) {
+                        shaError = getString(R.string.toast_update_sha256_failed);
+                    }
+                }
+                final String shaErrorFinal = shaError;
+                if (shaErrorFinal != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    apk.delete();
+                }
                 runOnUiThread(() -> {
                     if (activeUpdateCancelFlag == cancelFlag) activeUpdateCancelFlag = null;
                     if (cancelFlag.get() || isFinishing() || isDestroyed()) return;
+                    if (shaErrorFinal != null) {
+                        if (UPDATE_DOWNLOAD_TOKEN.equals(bannerDownloadToken)) {
+                            bannerDownloadToken = null;
+                            bannerShowsApkReady = false;
+                            hideDownloadBannerAnimated();
+                        }
+                        toast(shaErrorFinal);
+                        return;
+                    }
                     pendingInstallApk = apk;
                     showUpdateReadyBanner(apk);
                     requestInstallApk(apk);
@@ -3524,7 +3582,9 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(id);
         if (a == null) return false;
         Account previous = store.findById(store.getCurrentId());
-        ProxyHelper.apply(a.proxy);
+        // P0-2 时序：先按目标账号设代理，再创建/加载它的 WebView，顺序不能反；
+        // 否则首个请求会走上一个账号的代理。
+        ProxyHelper.applyForAccount(a.id, a.proxy);
         WebView target = getOrCreateWebView(a);
         if (target == null) {
             ProxyHelper.apply(previous != null ? previous.proxy : "");
@@ -4382,6 +4442,10 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_store_recovered));
         } else if ("corrupt".equals(n)) {
             toast(getString(R.string.toast_store_corrupt));
+        } else if ("proxy-decrypt".equals(n)) {
+            // P1-1：Keystore 密钥丢了（换机/清数据后常见），加密的代理凭据解不开了，
+            // 该账号的代理已清空为跟随系统网络，需重新填代理。
+            toast(getString(R.string.toast_proxy_decrypt_failed));
         }
     }
 
