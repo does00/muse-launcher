@@ -10,8 +10,8 @@ android {
         applicationId "com.seekstars.muselauncher"
         minSdk 29
         targetSdk 34
-        versionCode 11
-        versionName "1.5.1"
+        versionCode 12
+        versionName "1.5.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -27,8 +27,9 @@ android {
     // 注意：文件不存在时（比如 GitHub Actions 的 runner 上）不要强制引用，
     // 否则构建会直接失败；这时回落到 Gradle 默认的 debug 签名。
     // GitHub 打 tag 发版时，工作流会把 Secret 里的 keystore 解到
-    // $KEYSTORE_PATH，用下面的 release 签名配置签发版包；Secret 没配时
-    // 发版也回落到 debug 签名。keystore 文件本身永远不要提交进仓库。
+    // $KEYSTORE_PATH，用下面的 release 签名配置签发版包。工作流在 tag 发版
+    // 且 Secret 缺失时直接失败，禁止回退 debug 签名（本地开发构建仍回落
+    // debug 签名，那只是开发包，不发版）。keystore 文件本身永远不要提交进仓库。
     signingConfigs {
         debug {
             def localKey = file("../../muse-launcher-debug.keystore")
