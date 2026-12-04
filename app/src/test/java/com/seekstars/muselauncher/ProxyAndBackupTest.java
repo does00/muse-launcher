@@ -1,6 +1,7 @@
 package com.seekstars.muselauncher;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -107,17 +108,67 @@ public class ProxyAndBackupTest {
 
     @Test
     public void backup_exportRoundTripPreservesOrderAndFields() {
+        // 默认导出不含凭据：一号的代理只剩主机端口
         String json = AccountBackup.exportJson(twoAccounts());
         assertNotNull(json);
+        assertFalse(json.contains("user:pass"));
         List<Account> back = AccountBackup.parseImport(json);
         assertNotNull(back);
         assertEquals(2, back.size());
         assertEquals("一号", back.get(0).name);
-        assertEquals("http://user:pass@127.0.0.1:7891", back.get(0).proxy);
+        assertEquals("http://127.0.0.1:7891", back.get(0).proxy);
         assertEquals("一", back.get(0).avatar);
         assertEquals("主力", back.get(0).tags.get(0));
         assertEquals("二号", back.get(1).name);
         assertEquals("http://127.0.0.1:7892", back.get(1).proxy);
+    }
+
+    @Test
+    public void backup_exportOptInKeepsCredentials() {
+        String json = AccountBackup.exportJson(twoAccounts(), true);
+        assertNotNull(json);
+        List<Account> back = AccountBackup.parseImport(json);
+        assertNotNull(back);
+        assertEquals("http://user:pass@127.0.0.1:7891", back.get(0).proxy);
+    }
+
+    @Test
+    public void backup_stripProxyCredentials() {
+        assertEquals("http://127.0.0.1:7891",
+                AccountBackup.stripProxyCredentials("http://user:pass@127.0.0.1:7891"));
+        assertEquals("socks5://127.0.0.1:1080",
+                AccountBackup.stripProxyCredentials("socks5://user@127.0.0.1:1080"));
+        assertEquals("http://127.0.0.1:7891",
+                AccountBackup.stripProxyCredentials("http://127.0.0.1:7891"));
+        assertEquals("1.2.3.4:3129",
+                AccountBackup.stripProxyCredentials("user:pass@1.2.3.4:3129"));
+        assertEquals("", AccountBackup.stripProxyCredentials(""));
+        assertEquals("", AccountBackup.stripProxyCredentials(null));
+    }
+
+    @Test
+    public void backup_migrationEncryptsPlaintextCredentialsOnLoad() throws Exception {
+        // 旧版明文凭据落盘：构造时应自动迁移为密文，内存里仍是明文可用
+        AccountsStoreTest.FakeKv kv = new AccountsStoreTest.FakeKv();
+        kv.putString("list",
+                "[{\"id\":1,\"name\":\"一号\",\"avatar\":\"一\",\"hasImage\":false,"
+                        + "\"proxy\":\"http://user:pass@127.0.0.1:7891\",\"tags\":[]}]");
+        kv.putLong("nextId", 2L);
+        kv.putLong("currentId", 1L);
+        ProxyCrypto crypto = new ProxyCrypto(new ProxyCrypto.MemoryKeyProvider());
+        AccountsStore store = new AccountsStore(kv, crypto);
+        assertEquals("http://user:pass@127.0.0.1:7891", store.findById(1L).proxy);
+        String persisted = kv.getString("list", "");
+        assertFalse("migration must not leave plaintext credentials on disk",
+                persisted.contains("user:pass"));
+        assertTrue("migrated value must be ENC1 ciphertext",
+                persisted.contains("ENC1:"));
+        // 滚动备份也不留明文
+        String prev = kv.getString("list_prev", "");
+        assertFalse(prev.contains("user:pass"));
+        // 同一密钥的新实例能读回
+        AccountsStore s2 = new AccountsStore(kv, crypto);
+        assertEquals("http://user:pass@127.0.0.1:7891", s2.findById(1L).proxy);
     }
 
     @Test
