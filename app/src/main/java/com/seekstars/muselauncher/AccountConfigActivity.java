@@ -26,8 +26,6 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -40,12 +38,11 @@ public class AccountConfigActivity extends AppCompatActivity {
      *  因此走同一代理（含 407 账密应答），不会绕过代理直连。只取 IP 与国家。 */
     private static final String IP_LOOKUP_URL = "https://ip-api.com/json/?fields=status,query,country";
     private static final long TEST_TIMEOUT_MS = 10000;
-    /** Clash 本地监听端口扫描范围：7890..7899（FlClash 每组一个 mixed 监听端口）。
-     *  全部按 HTTP 混合端口处理；旧的“7892 是纯 SOCKS”假设已不再成立，
-     *  用户的 FlClash 里 7892 同样是 mixed 监听端口。 */
+    /** Clash 本地监听端口扫描范围：7890..7899（FlClash 每组一个监听端口）。
+     *  协议由 ProxyProbe 逐口判定（先 HTTP/mixed，失败再试 SOCKS5），不再假设
+     *  全部是 HTTP —— 纯 SOCKS5 口也会被正确识别。 */
     static final int CLASH_PORT_START = 7890;
     static final int CLASH_PORT_END = 7899;
-    private static final int PROBE_TIMEOUT_MS = 400;
 
     private AccountsStore store;
     private Account account;
@@ -474,7 +471,8 @@ public class AccountConfigActivity extends AppCompatActivity {
         }
         testBtn.setEnabled(true);
         testBtn.setText(R.string.config_proxy_test);
-        String base = getString(R.string.config_proxy_ok) + "（" + ms + " ms）· "
+        String protocol = ProxyProbe.protocolLabel(proxyInput.getText().toString().trim());
+        String base = getString(R.string.config_proxy_ok) + "（" + ms + " ms）· " + protocol + " · "
                 + (info != null
                 ? getString(R.string.config_proxy_exit_ip_fmt, info.display())
                 : getString(R.string.config_proxy_exit_ip_unknown));
@@ -495,13 +493,14 @@ public class AccountConfigActivity extends AppCompatActivity {
         detectBtn.setEnabled(false);
         testStatus.setText(R.string.config_proxy_detecting);
         new Thread(() -> {
-            int port = probeLocalProxy();
+            ProxyProbe.Result found = ProxyProbe.probeRange(CLASH_PORT_START, CLASH_PORT_END);
             runOnUiThread(() -> {
                 detecting = false;
                 detectBtn.setEnabled(true);
-                if (port > 0) {
-                    proxyInput.setText(proxyUrlForPort(port));
-                    testStatus.setText(getString(R.string.config_proxy_detect_found, port));
+                if (found != null) {
+                    proxyInput.setText(found.proxyUrl());
+                    testStatus.setText(getString(R.string.config_proxy_detect_found,
+                            found.port, ProxyProbe.protocolLabel(found.proxyUrl())));
                 } else {
                     testStatus.setText(R.string.config_proxy_detect_none);
                 }
@@ -511,19 +510,17 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     /** 探测本机 Clash 监听端口（7890..7899 顺序扫描），返回首个在监听的端口，未找到返回 0 */
     static int probeLocalProxy() {
-        for (int p = CLASH_PORT_START; p <= CLASH_PORT_END; p++) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", p), PROBE_TIMEOUT_MS);
-                return p;
-            } catch (Exception ignored) {
-            }
-        }
-        return 0;
+        ProxyProbe.Result found = ProxyProbe.probeRange(CLASH_PORT_START, CLASH_PORT_END);
+        return found != null ? found.port : 0;
     }
 
-    /** 7890..7899 全部是 FlClash mixed 监听端口，统一按 HTTP 处理 */
+    /** 按探测到的协议拼代理地址（兼容旧单参调用，默认 HTTP）。 */
     static String proxyUrlForPort(int port) {
-        return "http://" + "127.0.0.1:" + port;
+        return ProxyProbe.proxyUrlFor(port, ProxyProbe.PROTOCOL_HTTP);
+    }
+
+    static String proxyUrlForPort(int port, String protocol) {
+        return ProxyProbe.proxyUrlFor(port, protocol);
     }
 
     private void finishTest(boolean ok, String err, long ms) {
