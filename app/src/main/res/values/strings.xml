@@ -186,7 +186,7 @@
     <string name="gs_auto_approve_confirm_msg">About to enable L%1$d · %2$s.\n\nThe app will automatically click \"Always Allow / Allow / Review\" buttons on muse.ai (Deny and history items are never clicked). You can lower or turn it off anytime in Global Settings.</string>
     <string name="gs_auto_approve_confirm_ok">Enable</string>
     <string name="gs_task_board_title">Task Board (Cross-Account)</string>
-    <string name="gs_task_board_sub_on">On · Aggregates running / needs-review / completed chats across accounts (tap a card to jump and dismiss)</string>
+    <string name="gs_task_board_sub_on">On · Aggregates running / needs-review / completed chats across accounts (open tasks stay until explicitly deleted)</string>
     <string name="gs_task_board_sub_off">Off · Task probe script disabled; sidebar entry hidden</string>
     <string name="gs_state_on">On</string>
     <string name="gs_state_off">Off</string>
@@ -225,7 +225,7 @@
     <string name="task_board_title">Task Board</string>
     <string name="task_board_empty_summary">No tasks</string>
     <string name="task_board_clear_all">Clear All</string>
-    <string name="task_board_empty_hint">Start a chat in any account and task briefs will appear here.\nTap a task to jump straight to that chat and dismiss it.</string>
+    <string name="task_board_empty_hint">Start a chat in any account and task briefs will appear here.\nSearch by task title, summary, or account name.</string>
     <string name="toast_task_board_cleared">Task Board cleared</string>
     <string name="task_summary_review">Review %d</string>
     <string name="task_summary_running">Running %d</string>
@@ -237,6 +237,9 @@
     <string name="task_status_evicted">Hibernated</string>
     <string name="task_status_completed">Done</string>
     <string name="task_status_running">Running</string>
+    <string name="task_search_hint">Search tasks, summaries, or accounts</string>
+    <string name="task_search_no_results">No tasks match this search</string>
+    <string name="toast_task_target_unavailable">Could not open this task. Its entry was kept.</string>
     <string name="toast_account_missing">Account no longer exists</string>
     <string name="task_default_title_new">New Chat Task</string>
     <string name="task_default_title_regen">Regenerate Task</string>
@@ -541,7 +544,16 @@
     <!-- Muse Network Auto-Provisioning for Merged Pool -->
     <string name="pool_menu_network">Muse Network</string>
     <string name="pool_create_auto_network">Auto-setup Muse Network (pair + full-allow trust rules)</string>
-    <string name="pool_create_auto_network_hint">Automatically pairs the Hub with all Workers over Muse Network and grants unconditional permanent full-allow rules so background tasks run hands-free.</string>
+    <string name="pool_mode_local">Local handoff</string>
+    <string name="pool_mode_local_desc">Combine conversations and quota management on this device. No Muse Network links or long-lived permissions are created.</string>
+    <string name="pool_mode_network">Muse Network</string>
+    <string name="pool_mode_network_desc">The Hub coordinates Workers. Muse Network authorization is confirmed before setup; delegated work may use the quota of each account and is outside local quota protection.</string>
+    <string name="pool_mode_current_local">Current mode: local handoff. Accounts are not connected and no Muse Network permissions are granted automatically.</string>
+    <string name="pool_mode_current_network">Current mode: Muse Network. Authorization scope is confirmed before adding members; Muse account rules govern delegated usage.</string>
+    <string name="pool_mode_consent_title">Confirm Muse Network authorization</string>
+    <string name="pool_mode_consent_message">For group &quot;%1$s&quot;, this will connect Hub &quot;%2$s&quot; with Workers %3$s. Muse Network may create long-lived &quot;Always allow&quot; permissions for sharing and delegated work. Tasks run on the corresponding Muse account and use its quota; local quota protection cannot block them. Continue only if you control these accounts and accept this permission scope. Review or revoke links in Muse Network settings.</string>
+    <string name="pool_mode_consent_accept">Continue and authorize</string>
+    <string name="pool_network_unknown_account">Unknown account</string>
     <string name="pool_net_badge_off">Off</string>
     <string name="pool_net_badge_ready_short">Network Ready</string>
     <string name="pool_net_badge_provisioning_short">Pairing…</string>

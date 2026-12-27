@@ -186,7 +186,7 @@
     <string name="gs_auto_approve_confirm_msg">即将开启 L%1$d · %2$s。\n\n应用会在 muse.ai 页面自动点击「始终允许 / 允许 / 审核」等审批按钮（拒绝族和历史记录不会被点击）。可随时在全局设置中降级或关闭。</string>
     <string name="gs_auto_approve_confirm_ok">开启</string>
     <string name="gs_task_board_title">主任务面板（跨账号简报）</string>
-    <string name="gs_task_board_sub_on">已开启 · 实时汇总各账号进行中 / 待审核 / 已完成对话（点击卡片直达并移除）</string>
+    <string name="gs_task_board_sub_on">已开启 · 实时汇总各账号进行中 / 待审核 / 已完成对话（任务会保留，需显式删除）</string>
     <string name="gs_task_board_sub_off">已关闭 · 不注入任务监听脚本，侧边栏不显示入口</string>
     <string name="gs_state_on">已开启</string>
     <string name="gs_state_off">已关闭</string>
@@ -225,7 +225,7 @@
     <string name="task_board_title">主任务面板</string>
     <string name="task_board_empty_summary">暂无任务</string>
     <string name="task_board_clear_all">全部清除</string>
-    <string name="task_board_empty_hint">在任意账号发起对话后，任务简报会出现在这里。\n点击任务可直达对应对话并自动移除。</string>
+    <string name="task_board_empty_hint">在任意账号发起对话后，任务简报会出现在这里。\n可按任务标题、摘要或账号名称搜索。</string>
     <string name="toast_task_board_cleared">已清空任务面板</string>
     <string name="task_summary_review">待审核 %d</string>
     <string name="task_summary_running">进行中 %d</string>
@@ -237,6 +237,9 @@
     <string name="task_status_evicted">已休眠</string>
     <string name="task_status_completed">已完成</string>
     <string name="task_status_running">进行中</string>
+    <string name="task_search_hint">搜索任务、摘要或账号</string>
+    <string name="task_search_no_results">没有符合条件的任务</string>
+    <string name="toast_task_target_unavailable">无法打开该任务，任务入口已保留。</string>
     <string name="toast_account_missing">该账号已不存在</string>
     <string name="task_default_title_new">新对话任务</string>
     <string name="task_default_title_regen">重新生成任务</string>
@@ -541,7 +544,16 @@
     <!-- 联合工作组 Muse 互联自动组网 -->
     <string name="pool_menu_network">Muse 互联自动组网</string>
     <string name="pool_create_auto_network">自动配置 Muse 互联协同（自动配对 + 全量永久互信）</string>
-    <string name="pool_create_auto_network_hint">创建后自动完成主号与全部子号的 Muse 互联配对，并将子号共享与执行规则全部设为永久允许，无需人工二次确认。</string>
+    <string name="pool_mode_local">本地接力</string>
+    <string name="pool_mode_local_desc">在本机合并会话和额度管理；不建立 Muse 互联，不向其他账号授予长期访问权限。</string>
+    <string name="pool_mode_network">Muse 互联</string>
+    <string name="pool_mode_network_desc">由主号协调子号。创建时会继续确认 Muse 互联授权；执行任务可能使用对应账号的额度，本地额度保护不适用于互联任务。</string>
+    <string name="pool_mode_current_local">当前模式：本地接力。不会自动连接账号或授予 Muse 互联权限。</string>
+    <string name="pool_mode_current_network">当前模式：Muse 互联。添加成员前会再次确认授权范围；互联任务的额度由 Muse 账号自身规则决定。</string>
+    <string name="pool_mode_consent_title">确认 Muse 互联授权</string>
+    <string name="pool_mode_consent_message">将为工作组「%1$s」连接主号「%2$s」与子号：%3$s。Muse 互联可能为共享和执行规则写入长期「始终允许」权限；受托任务会在相应账号执行并消耗该账号额度，本地额度保护无法拦截。仅在你有权管理这些账号且接受此权限范围时继续。可在 Muse 互联设置中检查或撤销连接。</string>
+    <string name="pool_mode_consent_accept">继续并授权</string>
+    <string name="pool_network_unknown_account">未知账号</string>
     <string name="pool_net_badge_off">未配置</string>
     <string name="pool_net_badge_ready_short">互联就绪</string>
     <string name="pool_net_badge_provisioning_short">组网中…</string>

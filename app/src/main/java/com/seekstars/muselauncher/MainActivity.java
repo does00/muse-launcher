@@ -276,6 +276,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView taskBoardSummary;
     private TextView btnClearAllTasks;
     private TextView taskBoardEmpty;
+    private EditText taskSearchInput;
     private LinearLayout taskList;
     private SharedSpaceStore sharedSpace;
     private boolean sharedSpaceEnabled = false;
@@ -484,6 +485,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         store = new AccountsStore(this);
+        taskBoard.attachAccountsStore(store);
         darkTheme = store.isDarkTheme();
         AppCompatDelegate.setDefaultNightMode(
                 darkTheme ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
@@ -717,6 +719,16 @@ public class MainActivity extends AppCompatActivity {
         taskBoardSummary = findViewById(R.id.taskBoardSummary);
         btnClearAllTasks = findViewById(R.id.btnClearAllTasks);
         taskBoardEmpty = findViewById(R.id.taskBoardEmpty);
+        taskSearchInput = findViewById(R.id.taskSearchInput);
+        if (taskSearchInput != null) {
+            taskSearchInput.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    renderTaskBoard(true);
+                }
+                @Override public void afterTextChanged(Editable s) { }
+            });
+        }
         taskList = findViewById(R.id.taskList);
         if (btnRailTasks != null) {
             btnRailTasks.setOnClickListener(v -> {
@@ -5530,6 +5542,9 @@ public class MainActivity extends AppCompatActivity {
         if (btnClearAllTasks != null) {
             btnClearAllTasks.setVisibility(snap.totalCount() > 0 ? View.VISIBLE : View.GONE);
         }
+        if (taskSearchInput != null) {
+            taskSearchInput.setVisibility(snap.totalCount() > 0 ? View.VISIBLE : View.GONE);
+        }
         if (taskBoardEmpty != null) {
             taskBoardEmpty.setVisibility(snap.totalCount() == 0 ? View.VISIBLE : View.GONE);
         }
@@ -5540,9 +5555,28 @@ public class MainActivity extends AppCompatActivity {
         Context tc = themedContext();
         List<TaskBoardStore.TaskBrief> inProgress = new ArrayList<>();
         List<TaskBoardStore.TaskBrief> done = new ArrayList<>();
+        String search = taskSearchInput != null && taskSearchInput.getText() != null
+                ? taskSearchInput.getText().toString().trim().toLowerCase(Locale.ROOT)
+                : "";
         for (TaskBoardStore.TaskBrief b : snap.tasks) {
+            if (!search.isEmpty()) {
+                Account taskAccount = store.findById(b.accountId);
+                String accountName = taskAccount != null ? taskAccount.name : "";
+                String haystack = (b.title + " " + b.summary + " " + accountName).toLowerCase(Locale.ROOT);
+                if (!haystack.contains(search)) continue;
+            }
             if (b.state == TaskBoardStore.State.COMPLETED) done.add(b);
             else inProgress.add(b);
+        }
+        if (inProgress.isEmpty() && done.isEmpty()) {
+            TextView noResults = new TextView(tc);
+            noResults.setText(R.string.task_search_no_results);
+            noResults.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+            noResults.setTextSize(12f);
+            noResults.setGravity(Gravity.CENTER);
+            noResults.setPadding(dp(18), dp(20), dp(18), dp(20));
+            taskList.addView(noResults);
+            return;
         }
         if (!inProgress.isEmpty()) {
             taskList.addView(makeTaskSectionHeader(tc, getString(R.string.task_section_in_progress, inProgress.size())));
@@ -5683,20 +5717,27 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void openTaskBrief(TaskBoardStore.TaskBrief brief) {
-        taskBoard.remove(brief.key);
-        renderTaskBoard();
         Account a = store.findById(brief.accountId);
         if (a == null) {
             toast(getString(R.string.toast_account_missing));
             return;
         }
+        String targetUrl = TaskBoardStore.normalizeChatUrl(brief.chatUrl);
+        if (targetUrl.isEmpty() || !MuseUrlHelper.isMusePage(targetUrl)) {
+            toast(getString(R.string.toast_task_target_unavailable));
+            return;
+        }
         boolean ok = switchTo(a.id, false);
-        if (ok && currentWebView != null && MuseUrlHelper.isMusePage(brief.chatUrl)) {
+        if (!ok || currentWebView == null) {
+            toast(getString(R.string.toast_task_target_unavailable));
+            return;
+        }
+        if (ok && currentWebView != null) {
             String curUrl = currentWebView.getUrl();
             String curNorm = TaskBoardStore.normalizeChatUrl(curUrl);
-            if (!brief.chatUrl.equals(curNorm)
-                    && (!START_URL.equals(brief.chatUrl) || !MuseUrlHelper.isMusePage(curUrl))) {
-                currentWebView.loadUrl(brief.chatUrl);
+            if (!targetUrl.equals(curNorm)
+                    && (!START_URL.equals(targetUrl) || !MuseUrlHelper.isMusePage(curUrl))) {
+                currentWebView.loadUrl(targetUrl);
             }
         }
     }
@@ -12539,12 +12580,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private interface PoolPickCallback {
-        void onConfirmed(String poolName, long hubAccountId, List<Long> orderedMemberIds);
+        void onConfirmed(String poolName, long hubAccountId, List<Long> orderedMemberIds, boolean networkEnabled);
     }
 
     private void showPoolMembersDialog(int titleRes, String defaultName, List<Account> candidates,
                                        long initialHubId, Set<Long> preselectedWorkers,
-                                       int minWorkers, PoolPickCallback callback) {
+                                       int minWorkers, boolean showModeSelector,
+                                       boolean initialNetworkEnabled, PoolPickCallback callback) {
         Context tc = themedContext();
         int textPrimary = ContextCompat.getColor(tc, R.color.text_primary);
         int textMuted = ContextCompat.getColor(tc, R.color.text_muted);
@@ -12563,6 +12605,45 @@ public class MainActivity extends AppCompatActivity {
         input.setTextColor(textPrimary);
         input.setHintTextColor(textMuted);
         root.addView(input);
+
+        RadioGroup modeGroup = new RadioGroup(tc);
+        modeGroup.setOrientation(RadioGroup.VERTICAL);
+        RadioButton localMode = new RadioButton(tc);
+        localMode.setId(View.generateViewId());
+        localMode.setText(R.string.pool_mode_local);
+        localMode.setTextColor(textPrimary);
+        localMode.setTextSize(13f);
+        RadioButton networkMode = new RadioButton(tc);
+        networkMode.setId(View.generateViewId());
+        networkMode.setText(R.string.pool_mode_network);
+        networkMode.setTextColor(textPrimary);
+        networkMode.setTextSize(13f);
+        modeGroup.addView(localMode);
+        modeGroup.addView(networkMode);
+        modeGroup.check(initialNetworkEnabled ? networkMode.getId() : localMode.getId());
+        modeGroup.setVisibility(showModeSelector ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeLp.topMargin = dp(6);
+        root.addView(modeGroup, modeLp);
+
+        TextView modeHint = new TextView(tc);
+        modeHint.setTextColor(textMuted);
+        modeHint.setTextSize(11f);
+        modeHint.setText(showModeSelector
+                ? getString(initialNetworkEnabled ? R.string.pool_mode_network_desc : R.string.pool_mode_local_desc)
+                : getString(initialNetworkEnabled ? R.string.pool_mode_current_network : R.string.pool_mode_current_local));
+        LinearLayout.LayoutParams modeHintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeHintLp.leftMargin = dp(4);
+        modeHintLp.rightMargin = dp(4);
+        root.addView(modeHint, modeHintLp);
+        if (showModeSelector) {
+            modeGroup.setOnCheckedChangeListener((group, checkedId) -> modeHint.setText(
+                    checkedId == networkMode.getId()
+                            ? R.string.pool_mode_network_desc
+                            : R.string.pool_mode_local_desc));
+        }
 
         TextView hubLabel = new TextView(tc);
         hubLabel.setText(R.string.pool_pick_hub_label);
@@ -12668,16 +12749,6 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.min(dp(190), dp(46) * Math.max(1, candidates.size() - 1))));
         root.addView(scroller);
 
-        TextView netHint = new TextView(tc);
-        netHint.setText(R.string.pool_create_auto_network_hint);
-        netHint.setTextColor(textMuted);
-        netHint.setTextSize(11f);
-        LinearLayout.LayoutParams nhlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nhlp.topMargin = dp(8);
-        netHint.setLayoutParams(nhlp);
-        root.addView(netHint);
-
         hubSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -12704,14 +12775,46 @@ public class MainActivity extends AppCompatActivity {
                         }
                     }
                     if (ordered.size() - 1 < minWorkers) return;
-                    String nm = input.getText() != null ? input.getText().toString().trim() : "";
-                    if (nm.isEmpty()) nm = defaultName;
-                    dialog.dismiss();
-                    callback.onConfirmed(nm, chosenHubId, ordered);
+                    String enteredName = input.getText() != null ? input.getText().toString().trim() : "";
+                    final String nm = enteredName.isEmpty() ? defaultName : enteredName;
+                    boolean networkEnabled = modeGroup.getCheckedRadioButtonId() == networkMode.getId();
+                    if (showModeSelector && networkEnabled) {
+                        showPoolNetworkConsent(dialog, nm, chosenHubId, ordered,
+                                () -> callback.onConfirmed(nm, chosenHubId, ordered, true));
+                    } else {
+                        dialog.dismiss();
+                        callback.onConfirmed(nm, chosenHubId, ordered, networkEnabled);
+                    }
                 });
             }
         });
         dialog.show();
+    }
+
+    private void showPoolNetworkConsent(AlertDialog pickerDialog, String poolName,
+                                        long hubAccountId, List<Long> orderedMemberIds,
+                                        Runnable onConfirmed) {
+        Account hub = store.findById(hubAccountId);
+        String hubName = hub != null ? hub.name : getString(R.string.pool_network_unknown_account);
+        List<String> workerNames = new ArrayList<>();
+        for (Long id : orderedMemberIds) {
+            if (id == null || id == hubAccountId) continue;
+            Account worker = store.findById(id);
+            workerNames.add(worker != null ? worker.name : getString(R.string.pool_network_unknown_account));
+        }
+        String message = getString(R.string.pool_mode_consent_message,
+                poolName, hubName, TextUtils.join(", ", workerNames));
+        new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                .setTitle(R.string.pool_mode_consent_title)
+                .setMessage(message)
+                .setPositiveButton(R.string.pool_mode_consent_accept, (d, w) -> {
+                    if (pickerDialog != null) pickerDialog.dismiss();
+                    onConfirmed.run();
+                })
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
     }
 
     private void showCreateMergedPoolDialog() {
@@ -12737,16 +12840,18 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         showPoolMembersDialog(R.string.pool_dialog_create_title, getString(R.string.pool_name_default),
-                eligible, defaultHub, null, 1, (name, hubId, orderedIds) -> {
+                eligible, defaultHub, null, 1, true, false, (name, hubId, orderedIds, networkEnabled) -> {
                     try {
                         MergedPoolStore.MergedAccountPool created = mergedPools.createPool(
-                                name, orderedIds, true, System.currentTimeMillis());
-                        mergedPools.setPoolNetworkConfig(created.id, true, hubId,
-                                MergedPoolStore.NETWORK_STATUS_PROVISIONING);
+                                name, orderedIds, networkEnabled, System.currentTimeMillis());
+                        if (networkEnabled) {
+                            mergedPools.setPoolNetworkConfig(created.id, true, hubId,
+                                    MergedPoolStore.NETWORK_STATUS_PROVISIONING);
+                        }
                         renderAccounts();
                         refreshMergedPoolBar();
                         activateMergedPool(created.id);
-                        startNetworkProvisioning(created.id, false, null, true);
+                        if (networkEnabled) startNetworkProvisioning(created.id, false, null, true);
                     } catch (Exception ex) {
                         toast(getString(R.string.toast_pool_error_fmt, ex.getMessage()));
                     }
@@ -12766,7 +12871,7 @@ public class MainActivity extends AppCompatActivity {
             if (id != null && id != oldHubId) preWorkers.add(id);
         }
         showPoolMembersDialog(R.string.pool_dialog_edit_title, pool.name, eligible, oldHubId, preWorkers, 1,
-                (name, newHubId, orderedIds) -> {
+                false, pool.networkEnabled, (name, newHubId, orderedIds, networkEnabled) -> {
                     boolean hubChanged = newHubId != oldHubId;
                     List<Long> removed = new ArrayList<>();
                     for (Long old : pool.memberAccountIds) {
@@ -12832,20 +12937,39 @@ public class MainActivity extends AppCompatActivity {
                         }
                     };
 
-                    if (!unpairTargets.isEmpty()) {
-                        String msg = hubChanged
-                                ? getString(R.string.pool_switch_hub_confirm_fmt, resolveAccountName(newHubId))
-                                : getString(R.string.pool_edit_remove_unpair_warn_fmt, unpairTargets.size());
-                        new AlertDialog.Builder(this)
-                                .setTitle(R.string.pool_dialog_edit_title)
-                                .setMessage(msg)
-                                .setPositiveButton(R.string.gs_done, (d, w) ->
-                                        startNetworkUnpairFlow(pool, oldHubId, unpairTargets,
-                                                getString(R.string.pool_net_unpair_title), commitEdit))
-                                .setNegativeButton(R.string.btn_cancel, null)
-                                .show();
+                    Runnable confirmRemovalAndCommit = () -> {
+                        if (!unpairTargets.isEmpty()) {
+                            String msg = hubChanged
+                                    ? getString(R.string.pool_switch_hub_confirm_fmt, resolveAccountName(newHubId))
+                                    : getString(R.string.pool_edit_remove_unpair_warn_fmt, unpairTargets.size());
+                            new AlertDialog.Builder(this)
+                                    .setTitle(R.string.pool_dialog_edit_title)
+                                    .setMessage(msg)
+                                    .setPositiveButton(R.string.gs_done, (d, w) ->
+                                            startNetworkUnpairFlow(pool, oldHubId, unpairTargets,
+                                                    getString(R.string.pool_net_unpair_title), commitEdit))
+                                    .setNegativeButton(R.string.btn_cancel, null)
+                                    .show();
+                        } else {
+                            commitEdit.run();
+                        }
+                    };
+                    List<Long> networkAuthorizationTargets = new ArrayList<>();
+                    if (hubChanged) {
+                        for (Long id : orderedIds) {
+                            if (id != null && id != newHubId) networkAuthorizationTargets.add(id);
+                        }
                     } else {
-                        commitEdit.run();
+                        for (Long id : orderedIds) {
+                            if (id != null && !pool.memberAccountIds.contains(id)) {
+                                networkAuthorizationTargets.add(id);
+                            }
+                        }
+                    }
+                    if (pool.networkEnabled && !networkAuthorizationTargets.isEmpty()) {
+                        showPoolNetworkConsent(null, name, newHubId, networkAuthorizationTargets, confirmRemovalAndCommit);
+                    } else {
+                        confirmRemovalAndCommit.run();
                     }
                 });
     }
