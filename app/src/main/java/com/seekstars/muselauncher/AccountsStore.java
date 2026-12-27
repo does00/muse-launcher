@@ -26,6 +26,7 @@ public class AccountsStore {
     private static final String KEY_AUTO_APPROVE = "auto_approve";
     private static final String KEY_AUTO_APPROVE_LEVEL = "auto_approve_level";
     private static final String KEY_TASK_BOARD_ENABLED = "task_board_enabled";
+    private static final String KEY_TASK_BOARD_SNAPSHOT = "task_board_snapshot_v1";
     private static final String KEY_SHARED_SPACE_ENABLED = "shared_space_enabled_v2";
     private static final String KEY_SHARED_AUTO_ARCHIVE = "shared_space_auto_archive";
     private static final String KEY_LANGUAGE = "app_language";
@@ -413,6 +414,17 @@ public class AccountsStore {
 
     public synchronized void setTaskBoardEnabled(boolean enabled) {
         prefs.putBoolean(KEY_TASK_BOARD_ENABLED, enabled);
+    }
+
+    /** 读取持久化的主任务面板 JSON 快照（无记录时返回空串）。 */
+    public synchronized String getTaskBoardSnapshotJson() {
+        String v = prefs.getString(KEY_TASK_BOARD_SNAPSHOT, "");
+        return v == null ? "" : v;
+    }
+
+    /** 保存持久化的主任务面板 JSON 快照（空串/null 视为清空）。 */
+    public synchronized void setTaskBoardSnapshotJson(String snapshotJson) {
+        prefs.putString(KEY_TASK_BOARD_SNAPSHOT, snapshotJson == null ? "" : snapshotJson);
     }
 
     /** 本地共享区面板是否开启（联合工作组已覆盖绝大多数跨号接力场景，默认关闭以精简侧栏，可按需在全局设置开启） */

@@ -1,5 +1,6 @@
 package com.seekstars.muselauncher;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
@@ -16,12 +17,17 @@ import java.util.Map;
 
 /**
  * 跨账号主任务面板状态存储：汇总各账号发起的聊天任务（进行中 / 待审核 / 已完成）。
- * 支持首页 "/" 到具体对话 "/chat/..." 的无缝 key 迁移、去重及上限裁剪。
+ * 支持首页 "/" 到具体对话 "/chat/..." 的无缝 key 迁移、去重、上限裁剪及可选本地 JSON 快照持久化。
  */
 public final class TaskBoardStore {
 
-    public static final int MAX_TASKS = 50;
+    public static final int MAX_TASKS = 150;
+    public static final int SNAPSHOT_SCHEMA_VERSION = 1;
+    public static final int MAX_SNAPSHOT_JSON_CHARS = 128 * 1024;
+    private static final int MAX_PERSISTED_LOAD_CHARS = MAX_SNAPSHOT_JSON_CHARS * 4;
+    private static final int MAX_PERSISTED_URL_CHARS = 2048;
     private static final long HOME_TO_CHAT_MIGRATION_WINDOW_MS = 15_000L;
+    private static final String EVICTED_SUMMARY = "页面已休眠回收，点击查看最新状态";
 
     public enum State {
         RUNNING(0),
@@ -132,6 +138,42 @@ public final class TaskBoardStore {
 
     private final Object gate = new Object();
     private final Map<String, TaskBrief> tasks = new HashMap<>();
+    private AccountsStore persistenceStore;
+
+    public TaskBoardStore() {
+        this(null);
+    }
+
+    public TaskBoardStore(AccountsStore accountsStore) {
+        if (accountsStore != null) {
+            attachAccountsStore(accountsStore);
+        }
+    }
+
+    /**
+     * 绑定账号持久化存储以启用跨重启任务快照恢复与写盘；传 null 解除持久化绑定（保留当前内存状态）。
+     */
+    public void attachAccountsStore(AccountsStore accountsStore) {
+        synchronized (gate) {
+            this.persistenceStore = accountsStore;
+            if (accountsStore == null) return;
+            List<TaskBrief> restored = parseSnapshotJson(safeReadSnapshotJson(accountsStore));
+            boolean hadInMemory = !tasks.isEmpty();
+            if (!hadInMemory) {
+                tasks.clear();
+                for (TaskBrief brief : restored) {
+                    mergeLoadedTaskLocked(brief);
+                }
+                trimIfNeeded();
+            } else {
+                for (TaskBrief brief : restored) {
+                    mergeLoadedTaskLocked(brief);
+                }
+                trimIfNeeded();
+                persistLocked();
+            }
+        }
+    }
 
     public static String normalizeChatUrl(String url) {
         if (url == null) return "";
@@ -254,6 +296,8 @@ public final class TaskBoardStore {
                                 nowMs,
                                 0L,
                                 false));
+                        trimIfNeeded();
+                        persistLocked();
                         return true;
                     }
 
@@ -276,6 +320,7 @@ public final class TaskBoardStore {
                             0L,
                             false));
                     trimIfNeeded();
+                    persistLocked();
                     return true;
                 }
 
@@ -296,6 +341,7 @@ public final class TaskBoardStore {
                             nowMs,
                             target.completedAtMs,
                             false));
+                    persistLocked();
                     return true;
                 }
 
@@ -319,6 +365,7 @@ public final class TaskBoardStore {
                                 0L,
                                 false));
                         trimIfNeeded();
+                        persistLocked();
                         return true;
                     }
 
@@ -338,6 +385,7 @@ public final class TaskBoardStore {
                             nowMs,
                             target.completedAtMs,
                             false));
+                    persistLocked();
                     return true;
                 }
 
@@ -365,6 +413,7 @@ public final class TaskBoardStore {
                             nowMs,
                             false));
                     trimIfNeeded();
+                    persistLocked();
                     return true;
                 }
 
@@ -377,7 +426,9 @@ public final class TaskBoardStore {
     public boolean remove(String key) {
         if (key == null || key.isEmpty()) return false;
         synchronized (gate) {
-            return tasks.remove(key) != null;
+            boolean removed = tasks.remove(key) != null;
+            if (removed) persistLocked();
+            return removed;
         }
     }
 
@@ -385,6 +436,10 @@ public final class TaskBoardStore {
         synchronized (gate) {
             int count = tasks.size();
             tasks.clear();
+            AccountsStore store = persistenceStore;
+            if (store != null && (count > 0 || !safeReadSnapshotJson(store).isEmpty())) {
+                persistLocked();
+            }
             return count;
         }
     }
@@ -399,6 +454,7 @@ public final class TaskBoardStore {
                     removed++;
                 }
             }
+            if (removed > 0) persistLocked();
             return removed;
         }
     }
@@ -408,21 +464,25 @@ public final class TaskBoardStore {
             List<TaskBrief> toUpdate = new ArrayList<>();
             for (TaskBrief entry : tasks.values()) {
                 if (entry.accountId == accountId && entry.state != State.COMPLETED) {
-                    toUpdate.add(entry);
+                    if (!entry.evicted || !EVICTED_SUMMARY.equals(entry.summary)) {
+                        toUpdate.add(entry);
+                    }
                 }
             }
+            if (toUpdate.isEmpty()) return;
             for (TaskBrief entry : toUpdate) {
                 tasks.put(entry.key, entry.copyWith(
                         entry.key,
                         entry.chatUrl,
                         entry.title,
-                        "页面已休眠回收，点击查看最新状态",
+                        EVICTED_SUMMARY,
                         entry.state,
                         entry.startedAtMs,
                         entry.updatedAtMs,
                         entry.completedAtMs,
                         true));
             }
+            persistLocked();
         }
     }
 
@@ -450,10 +510,7 @@ public final class TaskBoardStore {
 
     public Snapshot snapshot() {
         synchronized (gate) {
-            List<TaskBrief> ordered = new ArrayList<>(tasks.values());
-            ordered.sort(Comparator
-                    .comparingInt((TaskBrief t) -> sortRank(t.state))
-                    .thenComparing(Comparator.comparingLong((TaskBrief t) -> t.updatedAtMs).reversed()));
+            List<TaskBrief> ordered = orderedTasksLocked();
             int running = 0;
             int review = 0;
             int completed = 0;
@@ -464,6 +521,230 @@ public final class TaskBoardStore {
             }
             return new Snapshot(ordered, running, review, completed);
         }
+    }
+
+    private List<TaskBrief> orderedTasksLocked() {
+        List<TaskBrief> ordered = new ArrayList<>(tasks.values());
+        ordered.sort(Comparator
+                .comparingInt((TaskBrief t) -> sortRank(t.state))
+                .thenComparing(Comparator.comparingLong((TaskBrief t) -> t.updatedAtMs).reversed())
+                .thenComparing(t -> t.key));
+        return ordered;
+    }
+
+    private void mergeLoadedTaskLocked(TaskBrief brief) {
+        TaskBrief existing = tasks.get(brief.key);
+        if (existing == null
+                || brief.updatedAtMs > existing.updatedAtMs
+                || (brief.updatedAtMs == existing.updatedAtMs
+                        && sortRank(brief.state) < sortRank(existing.state))) {
+            tasks.put(brief.key, brief);
+        }
+    }
+
+    private static String safeReadSnapshotJson(AccountsStore store) {
+        try {
+            String raw = store.getTaskBoardSnapshotJson();
+            return raw == null ? "" : raw;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private void persistLocked() {
+        AccountsStore store = persistenceStore;
+        if (store == null) return;
+        try {
+            if (tasks.isEmpty()) {
+                store.setTaskBoardSnapshotJson("");
+                return;
+            }
+            String json = serializeBoundedSnapshot(orderedTasksLocked());
+            if (json != null) {
+                store.setTaskBoardSnapshotJson(json);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    static String serializeBoundedSnapshot(List<TaskBrief> ordered) {
+        if (ordered == null || ordered.isEmpty()) return "";
+        List<TaskBrief> candidates = new ArrayList<>(ordered.size());
+        for (TaskBrief t : ordered) {
+            if (t != null) candidates.add(t);
+        }
+        while (candidates.size() > MAX_TASKS) {
+            TaskBrief victim = selectEvictionVictim(candidates);
+            if (victim == null) break;
+            candidates.remove(victim);
+        }
+        if (candidates.isEmpty()) return "";
+
+        String prefix = "{\"schemaVersion\":" + SNAPSHOT_SCHEMA_VERSION + ",\"tasks\":[";
+        String suffix = "]}";
+        int envelopeChars = prefix.length() + suffix.length();
+
+        List<String> encodedItems = new ArrayList<>(candidates.size());
+        int totalChars = envelopeChars;
+        for (int i = 0; i < candidates.size(); i++) {
+            String itemJson = encodeTaskBriefJson(candidates.get(i));
+            if (itemJson == null) return null;
+            encodedItems.add(itemJson);
+            totalChars += itemJson.length();
+            if (i > 0) totalChars += 1;
+        }
+
+        while (totalChars > MAX_SNAPSHOT_JSON_CHARS && !candidates.isEmpty()) {
+            TaskBrief victim = selectEvictionVictim(candidates);
+            if (victim == null) break;
+            int idx = candidates.indexOf(victim);
+            if (idx < 0) break;
+            candidates.remove(idx);
+            String removedJson = encodedItems.remove(idx);
+            totalChars -= removedJson.length();
+            if (!candidates.isEmpty()) {
+                totalChars -= 1;
+            }
+        }
+        if (candidates.isEmpty()) return "";
+
+        StringBuilder sb = new StringBuilder(Math.max(envelopeChars, totalChars));
+        sb.append(prefix);
+        for (int i = 0; i < encodedItems.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(encodedItems.get(i));
+        }
+        sb.append(suffix);
+        return sb.toString();
+    }
+
+    private static String encodeTaskBriefJson(TaskBrief t) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("accountId", t.accountId);
+            o.put("chatUrl", t.chatUrl);
+            o.put("title", t.title);
+            o.put("summary", t.summary);
+            o.put("state", t.state.name());
+            o.put("startedAtMs", t.startedAtMs);
+            o.put("updatedAtMs", t.updatedAtMs);
+            o.put("completedAtMs", t.completedAtMs);
+            if (t.evicted) o.put("evicted", true);
+            return o.toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static List<TaskBrief> parseSnapshotJson(String raw) {
+        if (raw == null) return Collections.emptyList();
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_PERSISTED_LOAD_CHARS) {
+            return Collections.emptyList();
+        }
+        try {
+            JSONTokener tokener = new JSONTokener(trimmed);
+            Object parsed = tokener.nextValue();
+            if (!(parsed instanceof JSONObject root)) return Collections.emptyList();
+            if (tokener.nextClean() != 0) return Collections.emptyList();
+
+            long version = optExactLong(root, "schemaVersion", -1L);
+            if (version != SNAPSHOT_SCHEMA_VERSION) return Collections.emptyList();
+
+            Object tasksVal = root.opt("tasks");
+            if (!(tasksVal instanceof JSONArray arr)) return Collections.emptyList();
+
+            List<TaskBrief> out = new ArrayList<>(Math.min(arr.length(), MAX_TASKS));
+            for (int i = 0; i < arr.length(); i++) {
+                Object item = arr.opt(i);
+                if (!(item instanceof JSONObject obj)) continue;
+                TaskBrief brief = parseTaskBriefObject(obj);
+                if (brief != null) out.add(brief);
+            }
+            return out;
+        } catch (Exception ignored) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static TaskBrief parseTaskBriefObject(JSONObject obj) {
+        long accountId = optExactLong(obj, "accountId", -1L);
+        if (accountId <= 0L) return null;
+
+        String rawUrl = optStringStrict(obj, "chatUrl");
+        if (rawUrl.isEmpty() || rawUrl.length() > MAX_PERSISTED_URL_CHARS) return null;
+        String cleanUrl = normalizeChatUrl(rawUrl);
+        if (cleanUrl.isEmpty()
+                || cleanUrl.length() > MAX_PERSISTED_URL_CHARS
+                || !MuseUrlHelper.isMusePage(cleanUrl)) {
+            return null;
+        }
+
+        State state = parseState(optStringStrict(obj, "state"));
+        if (state == null) return null;
+
+        String title = truncateText(optStringStrict(obj, "title"), 48);
+        if (title.isEmpty()) {
+            title = state == State.NEEDS_REVIEW ? "等待审批" : "新对话任务";
+        }
+        String summary = truncateText(optStringStrict(obj, "summary"), 80);
+
+        long startedAtMs = Math.max(0L, optExactLong(obj, "startedAtMs", 0L));
+        long updatedAtMs = Math.max(0L, optExactLong(obj, "updatedAtMs", startedAtMs));
+        if (startedAtMs == 0L && updatedAtMs > 0L) startedAtMs = updatedAtMs;
+        long completedAtMs = state == State.COMPLETED
+                ? Math.max(0L, optExactLong(obj, "completedAtMs", updatedAtMs))
+                : 0L;
+        boolean evicted = state != State.COMPLETED && optBooleanStrict(obj, "evicted", false);
+
+        String key = buildKey(accountId, cleanUrl);
+        return new TaskBrief(
+                key,
+                accountId,
+                cleanUrl,
+                title,
+                summary,
+                state,
+                startedAtMs,
+                updatedAtMs,
+                completedAtMs,
+                evicted);
+    }
+
+    private static State parseState(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "RUNNING":
+                return State.RUNNING;
+            case "NEEDS_REVIEW":
+                return State.NEEDS_REVIEW;
+            case "COMPLETED":
+                return State.COMPLETED;
+            default:
+                return null;
+        }
+    }
+
+    private static long optExactLong(JSONObject obj, String key, long fallback) {
+        if (obj.isNull(key)) return fallback;
+        Object val = obj.opt(key);
+        if (val instanceof Long l) return l;
+        if (val instanceof Integer i) return i.longValue();
+        if (val instanceof Short s) return s.longValue();
+        if (val instanceof Byte b) return b.longValue();
+        if (val instanceof Number n) {
+            double d = n.doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) return fallback;
+            long asLong = n.longValue();
+            if ((double) asLong == d) return asLong;
+        }
+        return fallback;
+    }
+
+    private static boolean optBooleanStrict(JSONObject obj, String key, boolean fallback) {
+        if (obj.isNull(key)) return fallback;
+        Object val = obj.opt(key);
+        return (val instanceof Boolean b) ? b : fallback;
     }
 
     private TaskBrief findActiveTask(long accountId, String key) {
@@ -497,26 +778,49 @@ public final class TaskBoardStore {
 
     private void trimIfNeeded() {
         while (tasks.size() > MAX_TASKS) {
-            TaskBrief oldestCompleted = null;
-            TaskBrief oldestAny = null;
-            for (TaskBrief t : tasks.values()) {
-                if (t.state == State.COMPLETED) {
-                    if (oldestCompleted == null || t.completedAtMs < oldestCompleted.completedAtMs) {
-                        oldestCompleted = t;
-                    }
-                }
-                if (oldestAny == null || t.updatedAtMs < oldestAny.updatedAtMs) {
-                    oldestAny = t;
-                }
-            }
-            if (oldestCompleted != null) {
-                tasks.remove(oldestCompleted.key);
-            } else if (oldestAny != null) {
-                tasks.remove(oldestAny.key);
+            TaskBrief victim = selectEvictionVictim(tasks.values());
+            if (victim != null) {
+                tasks.remove(victim.key);
             } else {
                 break;
             }
         }
+    }
+
+    private static TaskBrief selectEvictionVictim(Iterable<TaskBrief> items) {
+        TaskBrief oldestCompleted = null;
+        TaskBrief oldestAny = null;
+        for (TaskBrief t : items) {
+            if (t.state == State.COMPLETED) {
+                if (oldestCompleted == null || isOlderCompleted(t, oldestCompleted)) {
+                    oldestCompleted = t;
+                }
+            }
+            if (oldestAny == null || isOlderAny(t, oldestAny)) {
+                oldestAny = t;
+            }
+        }
+        return oldestCompleted != null ? oldestCompleted : oldestAny;
+    }
+
+    private static boolean isOlderCompleted(TaskBrief candidate, TaskBrief current) {
+        if (candidate.completedAtMs != current.completedAtMs) {
+            return candidate.completedAtMs < current.completedAtMs;
+        }
+        if (candidate.updatedAtMs != current.updatedAtMs) {
+            return candidate.updatedAtMs < current.updatedAtMs;
+        }
+        return candidate.key.compareTo(current.key) < 0;
+    }
+
+    private static boolean isOlderAny(TaskBrief candidate, TaskBrief current) {
+        if (candidate.updatedAtMs != current.updatedAtMs) {
+            return candidate.updatedAtMs < current.updatedAtMs;
+        }
+        if (candidate.startedAtMs != current.startedAtMs) {
+            return candidate.startedAtMs < current.startedAtMs;
+        }
+        return candidate.key.compareTo(current.key) < 0;
     }
 
     private static int sortRank(State state) {
