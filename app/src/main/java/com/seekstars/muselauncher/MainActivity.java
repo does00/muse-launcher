@@ -5562,7 +5562,8 @@ public class MainActivity extends AppCompatActivity {
             if (!search.isEmpty()) {
                 Account taskAccount = store.findById(b.accountId);
                 String accountName = taskAccount != null ? taskAccount.name : "";
-                String haystack = (b.title + " " + b.summary + " " + accountName).toLowerCase(Locale.ROOT);
+                String haystack = (localizeTaskText(b.title) + " " + localizeTaskText(b.summary) + " " + accountName)
+                        .toLowerCase(Locale.ROOT);
                 if (!haystack.contains(search)) continue;
             }
             if (b.state == TaskBoardStore.State.COMPLETED) done.add(b);
@@ -5727,17 +5728,26 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_task_target_unavailable));
             return;
         }
+        if (webViews.get(a.id) == null && getOrCreateWebView(a, targetUrl, false) == null) {
+            toast(getString(R.string.toast_task_target_unavailable));
+            return;
+        }
         boolean ok = switchTo(a.id, false);
         if (!ok || currentWebView == null) {
             toast(getString(R.string.toast_task_target_unavailable));
             return;
         }
         if (ok && currentWebView != null) {
-            String curUrl = currentWebView.getUrl();
+            WebView taskTarget = currentWebView;
+            String curUrl = taskTarget.getUrl();
             String curNorm = TaskBoardStore.normalizeChatUrl(curUrl);
             if (!targetUrl.equals(curNorm)
                     && (!START_URL.equals(targetUrl) || !MuseUrlHelper.isMusePage(curUrl))) {
-                currentWebView.loadUrl(targetUrl);
+                ProxyHelper.applyForAccount(a.id, a.proxy, false, () -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || currentWebView != taskTarget
+                            || store.getCurrentId() != a.id || webViews.get(a.id) != taskTarget) return;
+                    taskTarget.loadUrl(targetUrl);
+                }));
             }
         }
     }
@@ -12896,8 +12906,10 @@ public class MainActivity extends AppCompatActivity {
                             Map<Long, String> snaps = buildPoolAccountNameMap(pool);
                             MergedPoolStore.PoolUpdateResult res = mergedPools.updatePoolMembers(
                                     pool.id, name, orderedIds, snaps, System.currentTimeMillis());
-                            mergedPools.setPoolNetworkConfig(pool.id, true, newHubId, null);
-                            if (hubChanged) {
+                            if (pool.networkEnabled) {
+                                mergedPools.setPoolNetworkConfig(pool.id, true, newHubId, null);
+                            }
+                            if (pool.networkEnabled && hubChanged) {
                                 for (Long id : orderedIds) {
                                     if (id != null && id != newHubId) {
                                         mergedPools.updateMemberNetworkState(pool.id, id, null, null,
@@ -12905,7 +12917,7 @@ public class MainActivity extends AppCompatActivity {
                                     }
                                 }
                             }
-                            mergedPools.recomputePoolNetworkStatus(pool.id);
+                            if (pool.networkEnabled) mergedPools.recomputePoolNetworkStatus(pool.id);
                             for (Long remId : res.removedAccountIds) {
                                 WebView wv = webViews.snapshot().get(remId);
                                 if (wv != null) wv.evaluateJavascript(MergedPoolBridgeHelper.buildStopScript(), null);
@@ -12918,7 +12930,7 @@ public class MainActivity extends AppCompatActivity {
                             refreshMergedPoolBar();
                             toast(getString(R.string.toast_pool_updated_fmt, res.pool.name));
                             MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
-                            if (fresh != null && fresh.memberAccountIds.size() >= 2) {
+                            if (pool.networkEnabled && fresh != null && fresh.memberAccountIds.size() >= 2) {
                                 if (hubChanged || MergedPoolStore.countReadyNetworkPeers(fresh) < fresh.memberAccountIds.size()) {
                                     Set<Long> preLinked = new HashSet<>();
                                     if (hubChanged && orderedIds.contains(oldHubId)) {
@@ -13012,20 +13024,24 @@ public class MainActivity extends AppCompatActivity {
                         try {
                             mergedPools.updatePoolMembers(pool.id, pool.name, reordered,
                                     buildPoolAccountNameMap(pool), System.currentTimeMillis());
-                            mergedPools.setPoolNetworkConfig(pool.id, true, newHubId,
-                                    MergedPoolStore.NETWORK_STATUS_PROVISIONING);
-                            for (Long id : reordered) {
-                                if (id != newHubId) {
-                                    mergedPools.updateMemberNetworkState(pool.id, id, null, null,
-                                            MergedPoolStore.PEER_STATE_NONE, "", System.currentTimeMillis());
+                            if (pool.networkEnabled) {
+                                mergedPools.setPoolNetworkConfig(pool.id, true, newHubId,
+                                        MergedPoolStore.NETWORK_STATUS_PROVISIONING);
+                                for (Long id : reordered) {
+                                    if (id != newHubId) {
+                                        mergedPools.updateMemberNetworkState(pool.id, id, null, null,
+                                                MergedPoolStore.PEER_STATE_NONE, "", System.currentTimeMillis());
+                                    }
                                 }
                             }
                             mergedPools.setPoolActiveMember(pool.id, newHubId);
                             renderAccounts();
                             refreshMergedPoolBar();
-                            Set<Long> preLinked = new HashSet<>();
-                            if (oldAndNewAlreadyLinked) preLinked.add(oldHubId);
-                            startNetworkProvisioning(pool.id, true, preLinked);
+                            if (pool.networkEnabled) {
+                                Set<Long> preLinked = new HashSet<>();
+                                if (oldAndNewAlreadyLinked) preLinked.add(oldHubId);
+                                startNetworkProvisioning(pool.id, true, preLinked);
+                            }
                         } catch (Exception ex) {
                             toast(getString(R.string.toast_pool_error_fmt, ex.getMessage()));
                         }
@@ -13312,6 +13328,10 @@ public class MainActivity extends AppCompatActivity {
         if (pool == null || mergedPools == null) return;
         MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
         if (fresh == null) return;
+        if (!fresh.networkEnabled) {
+            requestPoolNetworkProvisioning(fresh.id, true);
+            return;
+        }
         long hubId = MergedPoolStore.resolveHubAccountId(fresh);
         AlertDialog dlg = new AlertDialog.Builder(this,
                 darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
@@ -13319,9 +13339,9 @@ public class MainActivity extends AppCompatActivity {
                 .setTitle(getString(R.string.pool_net_dialog_title_fmt, fresh.name))
                 .setMessage(formatPoolNetworkStatusMessage(fresh))
                 .setPositiveButton(R.string.pool_net_btn_provision,
-                        (d, w) -> startNetworkProvisioning(fresh.id, true))
+                        (d, w) -> requestPoolNetworkProvisioning(fresh.id, true))
                 .setNeutralButton(R.string.pool_net_btn_regrant_all,
-                        (d, w) -> startNetworkProvisioning(fresh.id, true))
+                        (d, w) -> requestPoolNetworkProvisioning(fresh.id, true))
                 .setNegativeButton(R.string.btn_cancel, null)
                 .create();
         activeNetStatusPoolId = fresh.id;
@@ -13343,6 +13363,26 @@ public class MainActivity extends AppCompatActivity {
             hubWv.evaluateJavascript(
                     MuseNetworkPoolHelper.buildHubCheckConnectionsScript(activeNetStatusToken, fresh.id, hubId), null);
         }
+    }
+
+    private void requestPoolNetworkProvisioning(String poolId, boolean forceAllWorkers) {
+        if (mergedPools == null || poolId == null || poolId.isEmpty()) return;
+        MergedPoolStore.MergedAccountPool pool = mergedPools.getPool(poolId);
+        if (pool == null || pool.memberAccountIds.size() < 2) return;
+        if (pool.networkEnabled) {
+            startNetworkProvisioning(poolId, forceAllWorkers);
+            return;
+        }
+        long hubId = MergedPoolStore.resolveHubAccountId(pool);
+        List<Long> workers = new ArrayList<>();
+        for (Long id : pool.memberAccountIds) {
+            if (id != null && id != hubId) workers.add(id);
+        }
+        showPoolNetworkConsent(null, pool.name, hubId, workers, () -> {
+            mergedPools.setPoolNetworkConfig(pool.id, true, hubId,
+                    MergedPoolStore.NETWORK_STATUS_PROVISIONING);
+            startNetworkProvisioning(pool.id, forceAllWorkers);
+        });
     }
 
     private void startNetworkProvisioning(String poolId, boolean forceAllWorkers) {

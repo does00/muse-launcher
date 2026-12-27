@@ -206,8 +206,8 @@ public class TaskBoardStoreTest {
         assertEquals(1, snap.needsReviewCount);
         assertEquals(2, snap.runningCount);
         assertEquals(1, snap.completedCount);
-        assertTrue(board2.hasRunningTask(1));
-        assertTrue(board2.hasRunningTask(2));
+        assertFalse("restored tasks must not be treated as live WebView work", board2.hasRunningTask(1));
+        assertFalse("restored review tasks have no live page either", board2.hasRunningTask(2));
         assertFalse(board2.hasRunningTask(3));
         assertFalse(board2.hasRunningTask(4));
 
@@ -216,11 +216,11 @@ public class TaskBoardStoreTest {
         assertEquals("2:https://muse.ai/chat/c200", tReview.key);
         assertEquals(TaskBoardStore.State.NEEDS_REVIEW, tReview.state);
         assertEquals("构建脚本", tReview.title);
-        assertEquals("需要确认执行", tReview.summary);
         assertEquals(3_000L, tReview.startedAtMs);
         assertEquals(3_500L, tReview.updatedAtMs);
         assertEquals(0L, tReview.completedAtMs);
-        assertFalse(tReview.evicted);
+        assertTrue(tReview.evicted);
+        assertEquals("页面已休眠回收，点击查看最新状态", tReview.summary);
 
         TaskBoardStore.TaskBrief tEvicted = snap.tasks.get(1);
         assertEquals("4:https://muse.ai/chat/c400", tEvicted.key);
@@ -232,7 +232,7 @@ public class TaskBoardStoreTest {
         assertEquals("1:https://muse.ai/chat/c100", tRunning.key);
         assertEquals(TaskBoardStore.State.RUNNING, tRunning.state);
         assertEquals("财报分析", tRunning.title);
-        assertEquals("正在检索…", tRunning.summary);
+        assertEquals("页面已休眠回收，点击查看最新状态", tRunning.summary);
         assertEquals(1_000L, tRunning.startedAtMs);
         assertEquals(2_500L, tRunning.updatedAtMs);
 
@@ -245,6 +245,9 @@ public class TaskBoardStoreTest {
         assertEquals(4_800L, tDone.updatedAtMs);
         assertEquals(4_800L, tDone.completedAtMs);
         assertFalse(tDone.evicted);
+
+        // A URL-less late completion cannot guess which restored (hibernated) task was active.
+        assertFalse(board2.reportEvent(1, "completed", "", "", "不应错误完成", 5_500L));
 
         // 重启后继续推进事件：账号 1 的任务完成后应保留原标题与 startedAtMs 并再次持久化
         assertTrue(board2.reportEvent(1, "completed", "https://muse.ai/chat/c100", "", "财报已完成", 6_000L));
@@ -389,7 +392,7 @@ public class TaskBoardStoreTest {
         TaskBoardStore.TaskBrief reviewItem = snap.tasks.get(0);
         assertEquals("2:https://muse.ai/chat/ok", reviewItem.key);
         assertEquals("等待审批", reviewItem.title);
-        assertEquals("", reviewItem.summary);
+        assertEquals("页面已休眠回收，点击查看最新状态", reviewItem.summary);
         assertEquals(300L, reviewItem.startedAtMs);
 
         TaskBoardStore.TaskBrief dupItem = snap.tasks.get(1);

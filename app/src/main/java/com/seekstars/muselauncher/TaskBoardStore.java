@@ -159,12 +159,28 @@ public final class TaskBoardStore {
             if (accountsStore == null) return;
             List<TaskBrief> restored = parseSnapshotJson(safeReadSnapshotJson(accountsStore));
             boolean hadInMemory = !tasks.isEmpty();
+            boolean normalizedRestoredState = false;
             if (!hadInMemory) {
                 tasks.clear();
                 for (TaskBrief brief : restored) {
-                    mergeLoadedTaskLocked(brief);
+                    TaskBrief restoredBrief = brief;
+                    if (brief.state != State.COMPLETED && !brief.evicted) {
+                        restoredBrief = brief.copyWith(
+                                brief.key,
+                                brief.chatUrl,
+                                brief.title,
+                                EVICTED_SUMMARY,
+                                brief.state,
+                                brief.startedAtMs,
+                                brief.updatedAtMs,
+                                brief.completedAtMs,
+                                true);
+                        normalizedRestoredState = true;
+                    }
+                    mergeLoadedTaskLocked(restoredBrief);
                 }
                 trimIfNeeded();
+                if (normalizedRestoredState) persistLocked();
             } else {
                 for (TaskBrief brief : restored) {
                     mergeLoadedTaskLocked(brief);
@@ -749,7 +765,8 @@ public final class TaskBoardStore {
 
     private TaskBrief findActiveTask(long accountId, String key) {
         TaskBrief found = tasks.get(key);
-        return (found != null && found.accountId == accountId && found.state != State.COMPLETED) ? found : null;
+        return (found != null && found.accountId == accountId && found.state != State.COMPLETED)
+                ? found : null;
     }
 
     private TaskBrief tryFindRecentHomeTask(long accountId, String newUrl, long nowMs) {
@@ -758,6 +775,7 @@ public final class TaskBoardStore {
         for (TaskBrief t : tasks.values()) {
             if (t.accountId == accountId
                     && t.state != State.COMPLETED
+                    && !t.evicted
                     && isRootHomeUrl(t.chatUrl)
                     && nowMs - t.updatedAtMs <= HOME_TO_CHAT_MIGRATION_WINDOW_MS) {
                 if (best == null || t.updatedAtMs > best.updatedAtMs) best = t;
@@ -769,7 +787,7 @@ public final class TaskBoardStore {
     private TaskBrief findLatestActiveTask(long accountId) {
         TaskBrief best = null;
         for (TaskBrief t : tasks.values()) {
-            if (t.accountId == accountId && t.state != State.COMPLETED) {
+            if (t.accountId == accountId && t.state != State.COMPLETED && !t.evicted) {
                 if (best == null || t.updatedAtMs > best.updatedAtMs) best = t;
             }
         }
