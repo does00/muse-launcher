@@ -269,6 +269,40 @@ public class TaskBoardStoreTest {
     }
 
     @Test
+    public void readStatePersistsAndLifecycleEventsReopenAttention() {
+        Map<String, Object> backing = new HashMap<>();
+        KeyValueStore kv = createFakeKv(backing);
+        TaskBoardStore board = new TaskBoardStore(new AccountsStore(kv));
+        String url = "https://muse.ai/chat/read-state";
+        String key = TaskBoardStore.buildKey(1L, url);
+
+        assertTrue(board.reportEvent(1L, "started", url, "Read state", "", 1_000L));
+        assertTrue(board.markRead(key, 1_100L));
+        assertTrue(board.reportEvent(1L, "progress", url, "", "Still working", 1_200L));
+        assertTrue(board.snapshot().tasks.get(0).isRead);
+        assertEquals(1_100L, board.snapshot().tasks.get(0).readAtMs);
+
+        TaskBoardStore restored = new TaskBoardStore(new AccountsStore(kv));
+        assertTrue(restored.snapshot().tasks.get(0).isRead);
+        assertEquals(0, restored.snapshot().unreadCount);
+
+        assertTrue(restored.reportEvent(1L, "review", url, "", "Approval needed", 1_300L));
+        assertFalse(restored.snapshot().tasks.get(0).isRead);
+        assertEquals(1, restored.snapshot().unreadCount);
+        assertTrue(restored.markRead(key, 1_400L));
+        assertEquals(0, restored.snapshot().unreadCount);
+        assertEquals(1, restored.snapshot().attentionCount);
+
+        assertTrue(restored.reportEvent(1L, "completed", url, "", "Done", 1_500L));
+        assertFalse(restored.snapshot().tasks.get(0).isRead);
+        assertEquals(1, restored.snapshot().unreadCount);
+        assertTrue(restored.markRead(key, 1_600L));
+        assertTrue(restored.reportEvent(1L, "started", url, "Restarted", "", 1_700L));
+        assertFalse(restored.snapshot().tasks.get(0).isRead);
+        assertEquals(1, restored.snapshot().unreadCount);
+    }
+
+    @Test
     public void retentionOverFiftyAcrossFiveAccounts_survivesRestartAndCapsAtMaxTasks() {
         assertTrue("MAX_TASKS must retain >50 and >=100 tasks", TaskBoardStore.MAX_TASKS >= 100);
 

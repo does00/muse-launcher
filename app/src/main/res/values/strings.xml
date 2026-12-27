@@ -230,6 +230,7 @@
     <string name="task_summary_review">Review %d</string>
     <string name="task_summary_running">Running %d</string>
     <string name="task_summary_completed">Done %d</string>
+    <string name="task_summary_unread">Unread %d</string>
     <string name="task_section_in_progress">In Progress (%d)</string>
     <string name="task_section_completed">Completed (%d)</string>
     <string name="task_account_fallback">Account #%d</string>
@@ -237,6 +238,7 @@
     <string name="task_status_evicted">Hibernated</string>
     <string name="task_status_completed">Done</string>
     <string name="task_status_running">Running</string>
+    <string name="task_status_unread">Unread</string>
     <string name="task_search_hint">Search tasks, summaries, or accounts</string>
     <string name="task_search_no_results">No tasks match this search</string>
     <string name="toast_task_target_unavailable">Could not open this task. Its entry was kept.</string>

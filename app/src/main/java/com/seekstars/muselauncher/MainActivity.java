@@ -278,6 +278,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView taskBoardEmpty;
     private EditText taskSearchInput;
     private LinearLayout taskList;
+    private long taskOpenAttemptCounter;
+    private TaskOpenAttempt pendingTaskOpen;
     private SharedSpaceStore sharedSpace;
     private boolean sharedSpaceEnabled = false;
     private boolean sharedAutoArchiveEnabled;
@@ -422,6 +424,22 @@ public class MainActivity extends AppCompatActivity {
     private File pendingInstallApk;
     private AtomicBoolean activeUpdateCancelFlag;
     private final Runnable hideDownloadBannerRunnable = this::hideDownloadBannerAnimated;
+
+    private static final class TaskOpenAttempt {
+        final long id;
+        final long accountId;
+        final String taskKey;
+        final String targetUrl;
+        final WebView webView;
+
+        TaskOpenAttempt(long id, long accountId, String taskKey, String targetUrl, WebView webView) {
+            this.id = id;
+            this.accountId = accountId;
+            this.taskKey = taskKey;
+            this.targetUrl = targetUrl;
+            this.webView = webView;
+        }
+    }
 
     /** 每个账号一个独立 WebView（Profile 只能在 WebView 初始化前设置一次）；按设备内存动态设定常驻上限 */
     private LruAccountRegistry<WebView> webViews = new LruAccountRegistry<>(3);
@@ -2534,6 +2552,7 @@ public class MainActivity extends AppCompatActivity {
                 if (MuseUrlHelper.isMusePage(url)) {
                     refreshLogged(false);
                 }
+                confirmPendingTaskOpen(view, a.id, url);
             }
 
             @Override
@@ -2541,6 +2560,7 @@ public class MainActivity extends AppCompatActivity {
                                         WebResourceError error) {
                 if (!request.isForMainFrame()) return;
                 webErrored.put((int) a.id, true);
+                clearPendingTaskOpen(view, a.id);
                 Log.i("MusePerf", "load error id=" + a.id
                         + " desc=" + error.getDescription());
                 if (a.id == store.getCurrentId()) {
@@ -2551,7 +2571,19 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse response) {
+                if (!request.isForMainFrame()) return;
+                webErrored.put((int) a.id, true);
+                clearPendingTaskOpen(view, a.id);
+                if (a.id == store.getCurrentId()) {
+                    showErrorOverlay(getString(R.string.toast_task_target_unavailable));
+                }
+            }
+
+            @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                clearPendingTaskOpen(view, a.id);
                 // M2: 渲染进程崩溃时销毁并重建该账号的 WebView，返回 true 拦截，避免拖垮整个应用。
                 // 账号的 Profile 数据不受影响，重建后仍是同一隔离环境（登录态保留）。
                 Long crashedId = null;
@@ -5160,6 +5192,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean switchTo(long id, boolean animate) {
+        if (pendingTaskOpen != null && pendingTaskOpen.accountId != id) pendingTaskOpen = null;
         Account a = store.findById(id);
         if (a == null || a.hibernated) return false;
         Account previous = store.findById(store.getCurrentId());
@@ -5490,11 +5523,12 @@ public class MainActivity extends AppCompatActivity {
         }
         TaskBoardStore.Snapshot snap = taskBoard.snapshot();
         if (railTaskBadge != null) {
-            if (snap.totalCount() == 0) {
+            int badgeCount = snap.attentionCount;
+            if (badgeCount == 0) {
                 railTaskBadge.setVisibility(View.GONE);
             } else {
                 railTaskBadge.setVisibility(View.VISIBLE);
-                railTaskBadge.setText(snap.totalCount() > 99 ? "99+" : String.valueOf(snap.totalCount()));
+                railTaskBadge.setText(badgeCount > 99 ? "99+" : String.valueOf(badgeCount));
                 GradientDrawable bg = new GradientDrawable();
                 bg.setShape(GradientDrawable.RECTANGLE);
                 bg.setCornerRadius(dp(8));
@@ -5535,6 +5569,10 @@ public class MainActivity extends AppCompatActivity {
                 if (snap.completedCount > 0) {
                     if (sb.length() > 0) sb.append(" · ");
                     sb.append(getString(R.string.task_summary_completed, snap.completedCount));
+                }
+                if (snap.unreadCount > 0) {
+                    if (sb.length() > 0) sb.append(" · ");
+                    sb.append(getString(R.string.task_summary_unread, snap.unreadCount));
                 }
                 taskBoardSummary.setText(sb.toString());
             }
@@ -5615,6 +5653,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_card));
+        card.setAlpha(brief.isRead ? 0.78f : 1f);
         card.setPadding(dp(11), dp(9), dp(9), dp(9));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -5669,6 +5708,23 @@ public class MainActivity extends AppCompatActivity {
         badgeBg.setColor(statusColor);
         badge.setBackground(badgeBg);
         topRow.addView(badge);
+        if (!brief.isRead) {
+            TextView unreadBadge = new TextView(this);
+            unreadBadge.setText(R.string.task_status_unread);
+            unreadBadge.setTextColor(0xFFFFFFFF);
+            unreadBadge.setTextSize(10f);
+            unreadBadge.setTypeface(null, Typeface.BOLD);
+            unreadBadge.setPadding(dp(7), dp(2), dp(7), dp(2));
+            GradientDrawable unreadBg = new GradientDrawable();
+            unreadBg.setShape(GradientDrawable.RECTANGLE);
+            unreadBg.setCornerRadius(dp(6));
+            unreadBg.setColor(0xFF2563EB);
+            unreadBadge.setBackground(unreadBg);
+            LinearLayout.LayoutParams unreadLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            unreadLp.leftMargin = dp(4);
+            topRow.addView(unreadBadge, unreadLp);
+        }
 
         TextView btnRemove = new TextView(this);
         btnRemove.setText("×");
@@ -5690,7 +5746,7 @@ public class MainActivity extends AppCompatActivity {
         titleView.setText(localizeTaskText(brief.title));
         titleView.setTextColor(textPrimary);
         titleView.setTextSize(13f);
-        titleView.setTypeface(null, Typeface.BOLD);
+        titleView.setTypeface(null, brief.isRead ? Typeface.NORMAL : Typeface.BOLD);
         titleView.setMaxLines(2);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
@@ -5728,7 +5784,10 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_task_target_unavailable));
             return;
         }
-        if (webViews.get(a.id) == null && getOrCreateWebView(a, targetUrl, false) == null) {
+        WebView existingTarget = webViews.get(a.id);
+        boolean createdForTask = existingTarget == null;
+        if (existingTarget == null) existingTarget = getOrCreateWebView(a, targetUrl, false);
+        if (existingTarget == null) {
             toast(getString(R.string.toast_task_target_unavailable));
             return;
         }
@@ -5737,18 +5796,50 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_task_target_unavailable));
             return;
         }
-        if (ok && currentWebView != null) {
-            WebView taskTarget = currentWebView;
-            String curUrl = taskTarget.getUrl();
-            String curNorm = TaskBoardStore.normalizeChatUrl(curUrl);
-            if (!targetUrl.equals(curNorm)
-                    && (!START_URL.equals(targetUrl) || !MuseUrlHelper.isMusePage(curUrl))) {
-                ProxyHelper.applyForAccount(a.id, a.proxy, false, () -> runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed() || currentWebView != taskTarget
-                            || store.getCurrentId() != a.id || webViews.get(a.id) != taskTarget) return;
-                    taskTarget.loadUrl(targetUrl);
-                }));
-            }
+        WebView taskTarget = currentWebView;
+        long attemptId = ++taskOpenAttemptCounter;
+        pendingTaskOpen = new TaskOpenAttempt(attemptId, a.id, brief.key, targetUrl, taskTarget);
+        mainHandler.postDelayed(() -> {
+            TaskOpenAttempt pending = pendingTaskOpen;
+            if (pending != null && pending.id == attemptId) pendingTaskOpen = null;
+        }, 20_000L);
+
+        String curNorm = TaskBoardStore.normalizeChatUrl(taskTarget.getUrl());
+        if (targetUrl.equals(curNorm) && Boolean.TRUE.equals(webLoaded.get((int) a.id))
+                && !webErrored.get((int) a.id, false)) {
+            confirmPendingTaskOpen(taskTarget, a.id, targetUrl);
+            return;
+        }
+        if (!targetUrl.equals(curNorm) && !createdForTask) {
+            ProxyHelper.applyForAccount(a.id, a.proxy, false, () -> runOnUiThread(() -> {
+                TaskOpenAttempt pending = pendingTaskOpen;
+                if (pending == null || pending.id != attemptId || isFinishing() || isDestroyed()
+                        || currentWebView != taskTarget || store.getCurrentId() != a.id
+                        || webViews.get(a.id) != taskTarget) return;
+                taskTarget.loadUrl(targetUrl);
+            }));
+        }
+    }
+
+    private void confirmPendingTaskOpen(WebView view, long accountId, String url) {
+        TaskOpenAttempt pending = pendingTaskOpen;
+        if (pending == null || pending.webView != view || pending.accountId != accountId
+                || store.getCurrentId() != accountId || currentWebView != view
+                || webErrored.get((int) accountId, false)) return;
+        String normalized = TaskBoardStore.normalizeChatUrl(url);
+        if (!pending.targetUrl.equals(normalized)) {
+            return;
+        }
+        pendingTaskOpen = null;
+        if (taskBoard.markRead(pending.taskKey, System.currentTimeMillis())) {
+            renderTaskBoard();
+        }
+    }
+
+    private void clearPendingTaskOpen(WebView view, long accountId) {
+        TaskOpenAttempt pending = pendingTaskOpen;
+        if (pending != null && pending.webView == view && pending.accountId == accountId) {
+            pendingTaskOpen = null;
         }
     }
 

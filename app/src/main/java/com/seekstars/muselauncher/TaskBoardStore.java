@@ -52,6 +52,8 @@ public final class TaskBoardStore {
         public final long updatedAtMs;
         public final long completedAtMs;
         public final boolean evicted;
+        public final boolean isRead;
+        public final long readAtMs;
 
         public TaskBrief(
                 String key,
@@ -64,6 +66,23 @@ public final class TaskBoardStore {
                 long updatedAtMs,
                 long completedAtMs,
                 boolean evicted) {
+            this(key, accountId, chatUrl, title, summary, state, startedAtMs,
+                    updatedAtMs, completedAtMs, evicted, false, 0L);
+        }
+
+        private TaskBrief(
+                String key,
+                long accountId,
+                String chatUrl,
+                String title,
+                String summary,
+                State state,
+                long startedAtMs,
+                long updatedAtMs,
+                long completedAtMs,
+                boolean evicted,
+                boolean isRead,
+                long readAtMs) {
             this.key = key;
             this.accountId = accountId;
             this.chatUrl = chatUrl;
@@ -74,6 +93,8 @@ public final class TaskBoardStore {
             this.updatedAtMs = updatedAtMs;
             this.completedAtMs = completedAtMs;
             this.evicted = evicted;
+            this.isRead = isRead;
+            this.readAtMs = readAtMs;
         }
 
         TaskBrief copyWith(
@@ -96,7 +117,14 @@ public final class TaskBoardStore {
                     newStartedAtMs,
                     newUpdatedAtMs,
                     newCompletedAtMs,
-                    newEvicted);
+                    newEvicted,
+                    isRead,
+                    readAtMs);
+        }
+
+        TaskBrief copyWithRead(boolean newIsRead, long newReadAtMs) {
+            return new TaskBrief(key, accountId, chatUrl, title, summary, state, startedAtMs,
+                    updatedAtMs, completedAtMs, evicted, newIsRead, newReadAtMs);
         }
     }
 
@@ -105,12 +133,21 @@ public final class TaskBoardStore {
         public final int runningCount;
         public final int needsReviewCount;
         public final int completedCount;
+        public final int unreadCount;
+        public final int attentionCount;
 
         public Snapshot(List<TaskBrief> tasks, int runningCount, int needsReviewCount, int completedCount) {
+            this(tasks, runningCount, needsReviewCount, completedCount, 0, 0);
+        }
+
+        public Snapshot(List<TaskBrief> tasks, int runningCount, int needsReviewCount, int completedCount,
+                        int unreadCount, int attentionCount) {
             this.tasks = Collections.unmodifiableList(tasks);
             this.runningCount = runningCount;
             this.needsReviewCount = needsReviewCount;
             this.completedCount = completedCount;
+            this.unreadCount = unreadCount;
+            this.attentionCount = attentionCount;
         }
 
         public int activeCount() {
@@ -311,7 +348,7 @@ public final class TaskBoardStore {
                                 migrated.startedAtMs,
                                 nowMs,
                                 0L,
-                                false));
+                                false).copyWithRead(false, 0L));
                         trimIfNeeded();
                         persistLocked();
                         return true;
@@ -400,7 +437,7 @@ public final class TaskBoardStore {
                             target.startedAtMs,
                             nowMs,
                             target.completedAtMs,
-                            false));
+                            false).copyWithRead(false, 0L));
                     persistLocked();
                     return true;
                 }
@@ -427,7 +464,7 @@ public final class TaskBoardStore {
                             target.startedAtMs,
                             nowMs,
                             nowMs,
-                            false));
+                            false).copyWithRead(false, 0L));
                     trimIfNeeded();
                     persistLocked();
                     return true;
@@ -445,6 +482,18 @@ public final class TaskBoardStore {
             boolean removed = tasks.remove(key) != null;
             if (removed) persistLocked();
             return removed;
+        }
+    }
+
+    /** Marks one task as read after the target conversation has been confirmed open. */
+    public boolean markRead(String key, long readAtMs) {
+        if (key == null || key.isEmpty()) return false;
+        synchronized (gate) {
+            TaskBrief task = tasks.get(key);
+            if (task == null || task.isRead) return false;
+            tasks.put(key, task.copyWithRead(true, Math.max(0L, readAtMs)));
+            persistLocked();
+            return true;
         }
     }
 
@@ -530,12 +579,16 @@ public final class TaskBoardStore {
             int running = 0;
             int review = 0;
             int completed = 0;
+            int unread = 0;
+            int attention = 0;
             for (TaskBrief t : ordered) {
                 if (t.state == State.NEEDS_REVIEW) review++;
                 else if (t.state == State.RUNNING) running++;
                 else completed++;
+                if (!t.isRead) unread++;
+                if (!t.isRead || t.state == State.NEEDS_REVIEW) attention++;
             }
-            return new Snapshot(ordered, running, review, completed);
+            return new Snapshot(ordered, running, review, completed, unread, attention);
         }
     }
 
@@ -646,6 +699,8 @@ public final class TaskBoardStore {
             o.put("updatedAtMs", t.updatedAtMs);
             o.put("completedAtMs", t.completedAtMs);
             if (t.evicted) o.put("evicted", true);
+            o.put("isRead", t.isRead);
+            o.put("readAtMs", t.isRead ? t.readAtMs : 0L);
             return o.toString();
         } catch (Exception ignored) {
             return null;
@@ -712,6 +767,8 @@ public final class TaskBoardStore {
                 ? Math.max(0L, optExactLong(obj, "completedAtMs", updatedAtMs))
                 : 0L;
         boolean evicted = state != State.COMPLETED && optBooleanStrict(obj, "evicted", false);
+        boolean isRead = optBooleanStrict(obj, "isRead", false);
+        long readAtMs = isRead ? Math.max(0L, optExactLong(obj, "readAtMs", 0L)) : 0L;
 
         String key = buildKey(accountId, cleanUrl);
         return new TaskBrief(
@@ -724,7 +781,9 @@ public final class TaskBoardStore {
                 startedAtMs,
                 updatedAtMs,
                 completedAtMs,
-                evicted);
+                evicted,
+                isRead,
+                readAtMs);
     }
 
     private static State parseState(String raw) {
