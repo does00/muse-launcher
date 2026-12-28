@@ -2751,6 +2751,7 @@ public class MainActivity extends AppCompatActivity {
 
         final String targetUrl = (initialUrl != null && !initialUrl.trim().isEmpty())
                 ? initialUrl.trim() : START_URL;
+        CloudBrowserCompat.install(wv);
         final WebView createdWv = wv;
         webContainer.addView(wv);
         webViews.put(a.id, wv);
