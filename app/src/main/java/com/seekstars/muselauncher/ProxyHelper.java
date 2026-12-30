@@ -28,12 +28,18 @@ public class ProxyHelper {
     static {
         RELAY.setLogger(msg -> Log.w("MuseProxy", "relay: " + msg));
     }
-    /** 记录最近一次已下发给 ProxyController 的逻辑上游代理归一化值 */
+    /** 记录最近一次已生效的上游代理归一化值 */
     private static String lastApplied;
-    /** 最近一次实际下发给 ProxyController 的地址（本地转发地址或直连空串） */
+    /** 最近一次已生效的下发给 ProxyController 的地址（本地转发地址或直连空串） */
     private static String lastEffectiveProxy;
-    /** 最近一次应用代理的账号 id（-1 表示未指定账号的通用调用） */
+    /** 最近一次已生效的账号 id（-1 表示未指定账号的通用调用） */
     private static long lastAppliedAccountId = -1;
+    /** 代理切换代次号与在途合并状态：防止快切 A→B→A 竞态，同时避免同账号 onResume 重复调用冲掉首屏 loadUrl 回调 */
+    private static long applyGeneration = 0L;
+    private static boolean applyInFlight = false;
+    private static String inFlightTarget;
+    private static long inFlightAccountId = -1L;
+    private static final java.util.List<Runnable> inFlightCallbacks = new java.util.ArrayList<>();
 
     private ProxyHelper() {
     }
@@ -62,7 +68,8 @@ public class ProxyHelper {
      * 按账号应用代理（支持强制刷新网络栈与异步生效回调）。
      *
      * @param force     true 时绕过缓存，主动断开旧连接并重新触发 ProxyController（用于强制重连/网络切换恢复）
-     * @param onApplied ProxyController 生效后触发的回调（可为 null）
+     * @param onApplied ProxyController 生效后触发的回调（可为 null；被不同账号/代理请求取代时自动丢弃过期回调；
+     *                  同一账号同一代理的并发/重入调用合并等待同一次完成，绝不冲掉既有 loadUrl 回调）
      */
     public static void applyForAccount(long accountId, String proxy, boolean force, Runnable onApplied) {
         if (!supported()) {
@@ -72,23 +79,51 @@ public class ProxyHelper {
         String trimmed = proxy == null ? "" : proxy.trim();
         String target = trimmed.isEmpty() ? "" : normalize(trimmed);
 
-        if (!force && target.equals(lastApplied) && accountId == lastAppliedAccountId) {
-            // 若配置了代理但转发层被意外停止，自动拉起
-            if (target.isEmpty() || RELAY.isRunning()) {
-                runSafe(onApplied);
+        final boolean hadInFlight;
+        final long gen;
+        synchronized (ProxyHelper.class) {
+            // 1. 无在途切换且已生效值完全一致：直接命中缓存
+            if (!force && !applyInFlight && target.equals(lastApplied) && accountId == lastAppliedAccountId) {
+                if (target.isEmpty() || RELAY.isRunning()) {
+                    // 在锁外执行回调
+                    hadInFlight = false;
+                    gen = -1L;
+                } else {
+                    hadInFlight = false;
+                    gen = ++applyGeneration;
+                    applyInFlight = true;
+                    inFlightTarget = target;
+                    inFlightAccountId = accountId;
+                    inFlightCallbacks.clear();
+                    if (onApplied != null) inFlightCallbacks.add(onApplied);
+                }
+            } else if (!force && applyInFlight && target.equals(inFlightTarget) && accountId == inFlightAccountId
+                    && (target.isEmpty() || RELAY.isRunning())) {
+                // 2. 同账号同代理已在途（如 onCreate 建页后 onResume 紧随调用）：合并回调，绝不递增代次冲掉 loadUrl
+                if (onApplied != null) inFlightCallbacks.add(onApplied);
                 return;
+            } else {
+                // 3. 新账号、新代理或 force 强制刷新：递增代次淘汰旧请求回调
+                hadInFlight = applyInFlight;
+                gen = ++applyGeneration;
+                applyInFlight = true;
+                inFlightTarget = target;
+                inFlightAccountId = accountId;
+                inFlightCallbacks.clear();
+                if (onApplied != null) inFlightCallbacks.add(onApplied);
             }
+        }
+        if (gen == -1L) {
+            runSafe(onApplied);
+            return;
         }
 
         try {
             if (controller == null) controller = ProxyController.getInstance();
             if (target.isEmpty()) {
                 RELAY.setUpstream("", force);
-                lastApplied = "";
-                lastEffectiveProxy = "";
-                lastAppliedAccountId = accountId;
                 Log.i("MuseProxy", "apply id=" + accountId + " proxy=(direct)" + (force ? " [force]" : ""));
-                controller.clearProxyOverride(EXEC, () -> runSafe(onApplied));
+                controller.clearProxyOverride(EXEC, () -> completeGeneration(gen, accountId, "", ""));
                 return;
             }
 
@@ -99,16 +134,17 @@ public class ProxyHelper {
                 effectiveProxy = RELAY.getLocalProxyUrl();
             }
 
-            boolean needReapplyController = force || !effectiveProxy.equals(lastEffectiveProxy);
-            lastApplied = target;
-            lastAppliedAccountId = accountId;
+            boolean needReapplyController;
+            synchronized (ProxyHelper.class) {
+                needReapplyController = force || hadInFlight || !effectiveProxy.equals(lastEffectiveProxy);
+            }
             Log.i("MuseProxy", "apply id=" + accountId
                     + " proxy=" + sanitizeForLog(target)
                     + (relayReady ? " via=" + effectiveProxy : " [direct-rule]")
                     + (force ? " [force]" : ""));
 
             if (!needReapplyController) {
-                runSafe(onApplied);
+                completeGeneration(gen, accountId, target, effectiveProxy);
                 return;
             }
 
@@ -118,12 +154,41 @@ public class ProxyHelper {
             ProxyConfig config = new ProxyConfig.Builder()
                     .addProxyRule(finalEffective)
                     .build();
-            controller.setProxyOverride(config, EXEC, () -> {
-                lastEffectiveProxy = finalEffective;
-                runSafe(onApplied);
-            });
+            controller.setProxyOverride(config, EXEC, () ->
+                    completeGeneration(gen, accountId, target, finalEffective));
         } catch (Exception ignored) {
-            runSafe(onApplied);
+            java.util.List<Runnable> pending = null;
+            synchronized (ProxyHelper.class) {
+                if (gen == applyGeneration) {
+                    applyInFlight = false;
+                    inFlightTarget = null;
+                    inFlightAccountId = -1L;
+                    pending = new java.util.ArrayList<>(inFlightCallbacks);
+                    inFlightCallbacks.clear();
+                }
+            }
+            if (pending != null) {
+                for (Runnable cb : pending) runSafe(cb);
+            }
+        }
+    }
+
+    private static void completeGeneration(long gen, long accountId, String target, String effectiveProxy) {
+        java.util.List<Runnable> toRun = null;
+        synchronized (ProxyHelper.class) {
+            if (gen == applyGeneration) {
+                lastApplied = target;
+                lastEffectiveProxy = effectiveProxy;
+                lastAppliedAccountId = accountId;
+                applyInFlight = false;
+                inFlightTarget = null;
+                inFlightAccountId = -1L;
+                toRun = new java.util.ArrayList<>(inFlightCallbacks);
+                inFlightCallbacks.clear();
+            }
+        }
+        if (toRun != null) {
+            for (Runnable cb : toRun) runSafe(cb);
         }
     }
 
@@ -152,8 +217,13 @@ public class ProxyHelper {
     }
 
     /** 停止本地转发代理并清理状态（Activity 彻底退出时调用）。 */
-    public static void shutdownRelay() {
+    public static synchronized void shutdownRelay() {
         RELAY.stop();
+        applyGeneration++;
+        applyInFlight = false;
+        inFlightTarget = null;
+        inFlightAccountId = -1L;
+        inFlightCallbacks.clear();
         lastEffectiveProxy = null;
         lastApplied = null;
         lastAppliedAccountId = -1L;

@@ -25,7 +25,9 @@ public class AccountsStore {
     private static final String KEY_SKIPPED_UPDATE_TAG = "skipped_update_tag";
     private static final String KEY_AUTO_APPROVE = "auto_approve";
     private static final String KEY_AUTO_APPROVE_LEVEL = "auto_approve_level";
+    private static final String KEY_NATIVE_APPROVAL = "native_approval_selected_";
     private static final String KEY_TASK_BOARD_ENABLED = "task_board_enabled";
+    private static final String KEY_TASK_HISTORY_ENABLED = "task_history_enabled";
     private static final String KEY_TASK_BOARD_SNAPSHOT = "task_board_snapshot_v1";
     private static final String KEY_SHARED_SPACE_ENABLED = "shared_space_enabled_v2";
     private static final String KEY_SHARED_AUTO_ARCHIVE = "shared_space_auto_archive";
@@ -39,6 +41,10 @@ public class AccountsStore {
     private static final String KEY_NETWORK_CONCURRENCY = "muse_network_concurrency";
     private static final String KEY_SYSTEM_NOTIFICATIONS = "system_notifications_enabled";
     private static final String KEY_NOTIFY_INTENT_TOKEN = "notify_intent_token";
+    private static final String KEY_FEATURE_QUICK_ASK = "feature_quick_ask_enabled";
+    private static final String KEY_FEATURE_DUAL_COMPARE = "feature_dual_compare_enabled";
+    private static final String KEY_FEATURE_FAVORITES = "feature_favorites_enabled";
+    private static final String KEY_FEATURE_TEMPLATES = "feature_templates_enabled";
 
     public static final int DEFAULT_NETWORK_CONCURRENCY = 1;
     public static final int MIN_NETWORK_CONCURRENCY = 1;
@@ -244,6 +250,7 @@ public class AccountsStore {
     public synchronized boolean remove(long id) {
         Account a = findById(id);
         if (a != null) accounts.remove(a);
+        if (hasNativeApprovalSelection(id)) setNativeApprovalSelected(id, false);
         if (currentId == id) {
             currentId = accounts.isEmpty() ? -1 : accounts.get(0).id;
         }
@@ -340,6 +347,15 @@ public class AccountsStore {
         prefs.putLong("currentId", id);
     }
 
+    /** 同步落盘 currentId（仅当 commitAll 成功后才更新内存值，失败时保持原账号不漂移）。 */
+    public synchronized boolean setCurrentSync(long id) {
+        if (!prefs.commitAll(java.util.Collections.singletonMap("currentId", id))) {
+            return false;
+        }
+        currentId = id;
+        return true;
+    }
+
     public boolean isFullscreen() {
         return prefs.getBoolean(KEY_FULLSCREEN, false);
     }
@@ -393,10 +409,27 @@ public class AccountsStore {
                 : AutoApproveHelper.LEVEL_OFF;
     }
 
-    public void setAutoApproveLevel(int level) {
+    public synchronized void setAutoApproveLevel(int level) {
         int clamped = AutoApproveHelper.clampLevel(level);
-        prefs.putLong(KEY_AUTO_APPROVE_LEVEL, clamped);
-        prefs.putBoolean(KEY_AUTO_APPROVE, clamped > AutoApproveHelper.LEVEL_OFF);
+        Map<String, Object> changes = new HashMap<>();
+        changes.put(KEY_AUTO_APPROVE_LEVEL, (long) clamped);
+        changes.put(KEY_AUTO_APPROVE, clamped > AutoApproveHelper.LEVEL_OFF);
+        if (clamped != AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+            for (Account account : accounts) {
+                if (hasNativeApprovalSelection(account.id)) changes.put(KEY_NATIVE_APPROVAL + account.id, false);
+            }
+        }
+        prefs.putAll(changes);
+    }
+
+    // This is only the user's choice of writer, never a credential or authorization to poll.
+    boolean hasNativeApprovalSelection(long id) {
+        return prefs.getBoolean(KEY_NATIVE_APPROVAL + id, false);
+    }
+
+    synchronized void setNativeApprovalSelected(long id, boolean selected) {
+        if (selected && (getAutoApproveLevel() != AutoApproveHelper.LEVEL_FULL_BACKGROUND || findById(id) == null)) return;
+        prefs.putBoolean(KEY_NATIVE_APPROVAL + id, selected);
     }
 
     public boolean isAutoApproveEnabled() {
@@ -414,6 +447,15 @@ public class AccountsStore {
 
     public synchronized void setTaskBoardEnabled(boolean enabled) {
         prefs.putBoolean(KEY_TASK_BOARD_ENABLED, enabled);
+    }
+
+    /** 是否持久化本机任务历史（独立于面板开关与系统通知开关，默认开启） */
+    public synchronized boolean isTaskHistoryEnabled() {
+        return prefs.getBoolean(KEY_TASK_HISTORY_ENABLED, true);
+    }
+
+    public synchronized void setTaskHistoryEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_TASK_HISTORY_ENABLED, enabled);
     }
 
     /** 读取持久化的主任务面板 JSON 快照（无记录时返回空串）。 */
@@ -522,6 +564,42 @@ public class AccountsStore {
 
     public synchronized void setAutoLoadOnStartup(boolean enabled) {
         prefs.putBoolean(KEY_AUTO_LOAD_ON_STARTUP, enabled);
+    }
+
+    /** 抽屉快捷工具栏：速问（默认关闭，按需在全局设置开启） */
+    public synchronized boolean isQuickAskEnabled() {
+        return prefs.getBoolean(KEY_FEATURE_QUICK_ASK, false);
+    }
+
+    public synchronized void setQuickAskEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_FEATURE_QUICK_ASK, enabled);
+    }
+
+    /** 抽屉快捷工具栏：双号对比（默认关闭，按需在全局设置开启） */
+    public synchronized boolean isDualCompareEnabled() {
+        return prefs.getBoolean(KEY_FEATURE_DUAL_COMPARE, false);
+    }
+
+    public synchronized void setDualCompareEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_FEATURE_DUAL_COMPARE, enabled);
+    }
+
+    /** 抽屉快捷工具栏：我的收藏（默认关闭，按需在全局设置开启） */
+    public synchronized boolean isFavoritesEnabled() {
+        return prefs.getBoolean(KEY_FEATURE_FAVORITES, false);
+    }
+
+    public synchronized void setFavoritesEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_FEATURE_FAVORITES, enabled);
+    }
+
+    /** 抽屉快捷工具栏：模板与记忆卡（默认关闭，按需在全局设置开启） */
+    public synchronized boolean isTemplatesEnabled() {
+        return prefs.getBoolean(KEY_FEATURE_TEMPLATES, false);
+    }
+
+    public synchronized void setTemplatesEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_FEATURE_TEMPLATES, enabled);
     }
 
     /** 鸿蒙/旧版 WebView 兼容模式提示是否已确认不再重复弹出 */

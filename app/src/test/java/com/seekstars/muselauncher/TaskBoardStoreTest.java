@@ -28,6 +28,56 @@ public class TaskBoardStoreTest {
     }
 
     @Test
+    public void historyPauseIsNotRetroactiveAcrossMigrationAndChatReuse() {
+        AccountsStore prefs = new AccountsStore(createFakeKv(new HashMap<>()));
+        TaskBoardStore board = new TaskBoardStore(prefs);
+        String chat = "https://muse.ai/chat/old";
+        String fresh = "https://muse.ai/chat/new";
+        board.reportEvent(1, "started", chat, "old title", "", 1);
+        board.reportEvent(1, "completed", chat, "", "old result", 2);
+        String original = prefs.getTaskBoardSnapshotJson();
+        prefs.setTaskHistoryEnabled(false);
+        board.reportEvent(1, "started", chat, "private title", "", 3);
+        board.reportEvent(2, "started", "https://muse.ai/", "private home", "", 4);
+        assertEquals(original, prefs.getTaskBoardSnapshotJson());
+        prefs.setTaskHistoryEnabled(true);
+        assertTrue(board.reportEvent(2, "progress", fresh, "", "private progress", 5));
+        assertTrue(board.reportEvent(2, "completed", fresh, "", "private result", 6));
+        assertTrue(board.markRead(TaskBoardStore.buildKey(2, fresh), 7));
+        board.reportEvent(1, "completed", chat, "", "private result", 8);
+        board.reportEvent(3, "started", fresh, "public", "", 9);
+        assertEquals(3, board.snapshot().totalCount());
+        assertFalse(prefs.getTaskBoardSnapshotJson().contains("private"));
+        TaskBoardStore.Snapshot restarted = new TaskBoardStore(prefs).snapshot();
+        assertEquals(2, restarted.totalCount());
+        assertEquals("old result", restarted.tasks.get(1).summary);
+        board.reportEvent(1, "started", chat, "", "new round", 10);
+        assertFalse(prefs.getTaskBoardSnapshotJson().contains("private"));
+        assertTrue(prefs.getTaskBoardSnapshotJson().contains("new round"));
+    }
+
+    @Test
+    public void pausedHistoryStillHonorsExplicitDeletionAndPrivateTurnLimit() {
+        AccountsStore prefs = new AccountsStore(createFakeKv(new HashMap<>()));
+        TaskBoardStore board = new TaskBoardStore(prefs);
+        for (int i = 1; i <= 3; i++) board.reportEvent(i, "started", "https://muse.ai/", "saved", "", i);
+        prefs.setTaskHistoryEnabled(false);
+        String chat = "https://muse.ai/chat/moved";
+        assertTrue(board.reportEvent(1, "progress", chat, "", "private", 5));
+        assertTrue(board.remove(TaskBoardStore.buildKey(1, chat)));
+        assertEquals(1, board.removeByAccount(2));
+        for (int i = 0; i <= TaskBoardStore.MAX_TASKS; i++) {
+            board.reportEvent(4, "started", "https://muse.ai/chat/" + i, "private", "", 20 + i);
+        }
+        assertEquals(TaskBoardStore.MAX_TASKS, board.snapshot().totalCount());
+        TaskBoardStore.Snapshot restored = new TaskBoardStore(prefs).snapshot();
+        assertEquals(1, restored.totalCount());
+        assertEquals(3, restored.tasks.get(0).accountId);
+        board.clearAll();
+        assertEquals(0, new TaskBoardStore(prefs).snapshot().totalCount());
+    }
+
+    @Test
     public void lifecycleMigrationOrderingAndCleanupWork() {
         TaskBoardStore board = new TaskBoardStore();
         assertFalse(board.hasRunningTask(1));

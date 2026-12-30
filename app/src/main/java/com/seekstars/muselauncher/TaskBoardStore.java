@@ -10,7 +10,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -175,6 +174,9 @@ public final class TaskBoardStore {
 
     private final Object gate = new Object();
     private final Map<String, TaskBrief> tasks = new HashMap<>();
+    // Only history may be serialized. The live panel can include private turns.
+    private final Map<String, TaskBrief> history = new HashMap<>();
+    private final Map<String, TaskBrief> privateTurns = new HashMap<>();
     private AccountsStore persistenceStore;
 
     public TaskBoardStore() {
@@ -196,35 +198,30 @@ public final class TaskBoardStore {
             if (accountsStore == null) return;
             List<TaskBrief> restored = parseSnapshotJson(safeReadSnapshotJson(accountsStore));
             boolean hadInMemory = !tasks.isEmpty();
-            boolean normalizedRestoredState = false;
-            if (!hadInMemory) {
-                tasks.clear();
-                for (TaskBrief brief : restored) {
-                    TaskBrief restoredBrief = brief;
-                    if (brief.state != State.COMPLETED && !brief.evicted) {
-                        restoredBrief = brief.copyWith(
-                                brief.key,
-                                brief.chatUrl,
-                                brief.title,
-                                EVICTED_SUMMARY,
-                                brief.state,
-                                brief.startedAtMs,
-                                brief.updatedAtMs,
-                                brief.completedAtMs,
-                                true);
-                        normalizedRestoredState = true;
-                    }
-                    mergeLoadedTaskLocked(restoredBrief);
-                }
-                trimIfNeeded();
-                if (normalizedRestoredState) persistLocked();
-            } else {
-                for (TaskBrief brief : restored) {
-                    mergeLoadedTaskLocked(brief);
-                }
-                trimIfNeeded();
-                persistLocked();
+            boolean normalize = false;
+            history.clear();
+            boolean saving = accountsStore.isTaskHistoryEnabled();
+            if (!saving) {
+                for (String key : tasks.keySet()) privateTurns.putIfAbsent(key, null);
             }
+            for (TaskBrief brief : restored) {
+                if (!hadInMemory && brief.state != State.COMPLETED && !brief.evicted) {
+                    brief = brief.copyWith(brief.key, brief.chatUrl, brief.title, EVICTED_SUMMARY,
+                            brief.state, brief.startedAtMs, brief.updatedAtMs, brief.completedAtMs, true);
+                    normalize = true;
+                }
+                history.put(brief.key, brief);
+                mergeLoadedTaskLocked(brief);
+                if (tasks.get(brief.key) == brief) privateTurns.remove(brief.key);
+            }
+            if (saving) {
+                for (TaskBrief task : tasks.values()) {
+                    if (!privateTurns.containsKey(task.key)) history.put(task.key, task);
+                }
+            }
+            trimIfNeeded(tasks);
+            trimIfNeeded(history);
+            if (saving && (normalize || hadInMemory)) persistLocked();
         }
     }
 
@@ -337,9 +334,8 @@ public final class TaskBoardStore {
                     String key = buildKey(accountId, cleanUrl);
                     TaskBrief migrated = tryFindRecentHomeTask(accountId, cleanUrl, nowMs);
                     if (migrated != null && !migrated.key.equals(key)) {
-                        tasks.remove(migrated.key);
                         String resolvedTitle = !cleanTitle.isEmpty() ? cleanTitle : migrated.title;
-                        tasks.put(key, migrated.copyWith(
+                        recordTurnLocked(migrated, migrated.copyWith(
                                 key,
                                 cleanUrl,
                                 resolvedTitle.isEmpty() ? "新对话任务" : resolvedTitle,
@@ -349,19 +345,18 @@ public final class TaskBoardStore {
                                 nowMs,
                                 0L,
                                 false).copyWithRead(false, 0L));
-                        trimIfNeeded();
-                        persistLocked();
                         return true;
                     }
 
                     TaskBrief existing = tasks.get(key);
+                    if (privateTurns.containsKey(key)) existing = null;
                     String finalTitle = !cleanTitle.isEmpty()
                             ? cleanTitle
                             : (existing != null && !existing.title.isEmpty() ? existing.title : "新对话任务");
                     long startedAt = existing != null && existing.state != State.COMPLETED
                             ? existing.startedAtMs
                             : nowMs;
-                    tasks.put(key, new TaskBrief(
+                    recordTurnLocked(null, new TaskBrief(
                             key,
                             accountId,
                             cleanUrl,
@@ -372,8 +367,6 @@ public final class TaskBoardStore {
                             nowMs,
                             0L,
                             false));
-                    trimIfNeeded();
-                    persistLocked();
                     return true;
                 }
 
@@ -383,8 +376,7 @@ public final class TaskBoardStore {
                     TaskBrief target = findActiveTask(accountId, key);
                     if (target == null) target = tryFindRecentHomeTask(accountId, cleanUrl, nowMs);
                     if (target == null) return false;
-                    if (!target.key.equals(key)) tasks.remove(target.key);
-                    tasks.put(key, target.copyWith(
+                    recordTurnLocked(target, target.copyWith(
                             key,
                             cleanUrl,
                             target.title,
@@ -394,7 +386,6 @@ public final class TaskBoardStore {
                             nowMs,
                             target.completedAtMs,
                             false));
-                    persistLocked();
                     return true;
                 }
 
@@ -402,11 +393,11 @@ public final class TaskBoardStore {
                     String key = hasMuseUrl ? buildKey(accountId, cleanUrl) : "";
                     TaskBrief target = !key.isEmpty() ? findActiveTask(accountId, key) : null;
                     if (target == null && hasMuseUrl) target = tryFindRecentHomeTask(accountId, cleanUrl, nowMs);
-                    if (target == null) target = findLatestActiveTask(accountId);
+                    if (target == null && !hasMuseUrl) target = findLatestActiveTask(accountId);
 
                     if (target == null) {
                         if (!hasMuseUrl) return false;
-                        tasks.put(key, new TaskBrief(
+                        recordTurnLocked(null, new TaskBrief(
                                 key,
                                 accountId,
                                 cleanUrl,
@@ -417,8 +408,6 @@ public final class TaskBoardStore {
                                 nowMs,
                                 0L,
                                 false));
-                        trimIfNeeded();
-                        persistLocked();
                         return true;
                     }
 
@@ -427,8 +416,7 @@ public final class TaskBoardStore {
                             && isRootHomeUrl(target.chatUrl)
                             && !isRootHomeUrl(cleanUrl);
                     String finalKey = migrateKey ? key : target.key;
-                    if (!finalKey.equals(target.key)) tasks.remove(target.key);
-                    tasks.put(finalKey, target.copyWith(
+                    recordTurnLocked(target, target.copyWith(
                             finalKey,
                             migrateKey ? cleanUrl : target.chatUrl,
                             target.title,
@@ -438,7 +426,6 @@ public final class TaskBoardStore {
                             nowMs,
                             target.completedAtMs,
                             false).copyWithRead(false, 0L));
-                    persistLocked();
                     return true;
                 }
 
@@ -446,7 +433,7 @@ public final class TaskBoardStore {
                     String key = hasMuseUrl ? buildKey(accountId, cleanUrl) : "";
                     TaskBrief target = !key.isEmpty() ? findActiveTask(accountId, key) : null;
                     if (target == null && hasMuseUrl) target = tryFindRecentHomeTask(accountId, cleanUrl, nowMs);
-                    if (target == null) target = findLatestActiveTask(accountId);
+                    if (target == null && !hasMuseUrl) target = findLatestActiveTask(accountId);
                     if (target == null) return false;
 
                     boolean migrateKey = !key.isEmpty()
@@ -454,8 +441,7 @@ public final class TaskBoardStore {
                             && isRootHomeUrl(target.chatUrl)
                             && !isRootHomeUrl(cleanUrl);
                     String finalKey = migrateKey ? key : target.key;
-                    if (!finalKey.equals(target.key)) tasks.remove(target.key);
-                    tasks.put(finalKey, target.copyWith(
+                    recordTurnLocked(target, target.copyWith(
                             finalKey,
                             migrateKey ? cleanUrl : target.chatUrl,
                             target.title,
@@ -465,8 +451,6 @@ public final class TaskBoardStore {
                             nowMs,
                             nowMs,
                             false).copyWithRead(false, 0L));
-                    trimIfNeeded();
-                    persistLocked();
                     return true;
                 }
 
@@ -476,12 +460,39 @@ public final class TaskBoardStore {
         }
     }
 
+    private void recordTurnLocked(TaskBrief previous, TaskBrief next) {
+        boolean saving = persistenceStore == null || persistenceStore.isTaskHistoryEnabled();
+        boolean wasPrivate = previous != null && privateTurns.containsKey(previous.key);
+        TaskBrief original = previous != null ? privateTurns.remove(previous.key) : null;
+        boolean migrating = previous != null && !previous.key.equals(next.key);
+        if (migrating) tasks.remove(previous.key);
+        tasks.put(next.key, next);
+        if (!saving || wasPrivate) {
+            // Follow a private turn across URL changes. Remember its prior home snapshot for deletion.
+            if (migrating && original == null) original = history.get(previous.key);
+            privateTurns.put(next.key, original);
+        } else {
+            privateTurns.remove(next.key);
+            if (migrating) history.remove(previous.key);
+            history.put(next.key, next);
+            trimIfNeeded(history);
+            persistLocked();
+        }
+        trimIfNeeded(tasks);
+    }
+
     public boolean remove(String key) {
         if (key == null || key.isEmpty()) return false;
         synchronized (gate) {
             boolean removed = tasks.remove(key) != null;
-            if (removed) persistLocked();
-            return removed;
+            TaskBrief original = privateTurns.remove(key);
+            boolean changed = history.remove(key) != null;
+            if (original != null && history.get(original.key) == original) {
+                history.remove(original.key);
+                changed = true;
+            }
+            if (changed) persistLocked();
+            return removed || changed;
         }
     }
 
@@ -491,8 +502,9 @@ public final class TaskBoardStore {
         synchronized (gate) {
             TaskBrief task = tasks.get(key);
             if (task == null || task.isRead) return false;
-            tasks.put(key, task.copyWithRead(true, Math.max(0L, readAtMs)));
-            persistLocked();
+            TaskBrief read = task.copyWithRead(true, Math.max(0L, readAtMs));
+            tasks.put(key, read);
+            if (history.replace(key, task, read)) persistLocked();
             return true;
         }
     }
@@ -501,6 +513,8 @@ public final class TaskBoardStore {
         synchronized (gate) {
             int count = tasks.size();
             tasks.clear();
+            history.clear();
+            privateTurns.clear();
             AccountsStore store = persistenceStore;
             if (store != null && (count > 0 || !safeReadSnapshotJson(store).isEmpty())) {
                 persistLocked();
@@ -511,15 +525,11 @@ public final class TaskBoardStore {
 
     public int removeByAccount(long accountId) {
         synchronized (gate) {
-            int removed = 0;
-            Iterator<Map.Entry<String, TaskBrief>> it = tasks.entrySet().iterator();
-            while (it.hasNext()) {
-                if (it.next().getValue().accountId == accountId) {
-                    it.remove();
-                    removed++;
-                }
-            }
-            if (removed > 0) persistLocked();
+            int count = tasks.size();
+            tasks.values().removeIf(task -> task.accountId == accountId);
+            privateTurns.keySet().retainAll(tasks.keySet());
+            int removed = count - tasks.size();
+            if (history.values().removeIf(task -> task.accountId == accountId)) persistLocked();
             return removed;
         }
     }
@@ -535,8 +545,9 @@ public final class TaskBoardStore {
                 }
             }
             if (toUpdate.isEmpty()) return;
+            boolean changed = false;
             for (TaskBrief entry : toUpdate) {
-                tasks.put(entry.key, entry.copyWith(
+                TaskBrief evicted = entry.copyWith(
                         entry.key,
                         entry.chatUrl,
                         entry.title,
@@ -545,9 +556,11 @@ public final class TaskBoardStore {
                         entry.startedAtMs,
                         entry.updatedAtMs,
                         entry.completedAtMs,
-                        true));
+                        true);
+                tasks.put(entry.key, evicted);
+                changed |= history.replace(entry.key, entry, evicted);
             }
-            persistLocked();
+            if (changed && persistenceStore != null && persistenceStore.isTaskHistoryEnabled()) persistLocked();
         }
     }
 
@@ -575,7 +588,7 @@ public final class TaskBoardStore {
 
     public Snapshot snapshot() {
         synchronized (gate) {
-            List<TaskBrief> ordered = orderedTasksLocked();
+            List<TaskBrief> ordered = orderedTasksLocked(tasks);
             int running = 0;
             int review = 0;
             int completed = 0;
@@ -592,7 +605,7 @@ public final class TaskBoardStore {
         }
     }
 
-    private List<TaskBrief> orderedTasksLocked() {
+    private static List<TaskBrief> orderedTasksLocked(Map<String, TaskBrief> tasks) {
         List<TaskBrief> ordered = new ArrayList<>(tasks.values());
         ordered.sort(Comparator
                 .comparingInt((TaskBrief t) -> sortRank(t.state))
@@ -624,11 +637,7 @@ public final class TaskBoardStore {
         AccountsStore store = persistenceStore;
         if (store == null) return;
         try {
-            if (tasks.isEmpty()) {
-                store.setTaskBoardSnapshotJson("");
-                return;
-            }
-            String json = serializeBoundedSnapshot(orderedTasksLocked());
+            String json = serializeBoundedSnapshot(orderedTasksLocked(history));
             if (json != null) {
                 store.setTaskBoardSnapshotJson(json);
             }
@@ -853,11 +862,12 @@ public final class TaskBoardStore {
         return best;
     }
 
-    private void trimIfNeeded() {
+    private void trimIfNeeded(Map<String, TaskBrief> tasks) {
         while (tasks.size() > MAX_TASKS) {
             TaskBrief victim = selectEvictionVictim(tasks.values());
             if (victim != null) {
                 tasks.remove(victim.key);
+                if (tasks == this.tasks) privateTurns.remove(victim.key);
             } else {
                 break;
             }
